@@ -129,6 +129,72 @@ flowchart LR
 2. **数据面与控制面分离**：KV 页面经通道直传（图中最粗的箭头）；传输对象与范围经 vLLM 的 metadata 下发；alloc 握手经 ZMQ 完成。
 3. **入口代理仅负责顺序调度**：先发送 prefill 请求（`max_tokens=1`，输出丢弃），返回后再发送 decode 请求。prefill 请求失败或超时仅记录日志，D 节点将自行重算，服务不中断。
 
+### 1.5 粒度单位：token、block、chunk、页与缓冲区
+
+本分支涉及四个长度单位和三块内存区域，分别属于不同的系统。
+
+**四个单位，从小到大：**
+
+| 单位 | 所属系统 | 大小 | 含义 |
+| :-- | :-- | :-- | :-- |
+| token | 模型 | 1 | 输入的基本单位。每个 token 在每一层对应一对 K、V 向量 |
+| block（块） | vLLM | `block_size` 个 token（示例 128） | vLLM 分页池的分配单位。一个请求的块分散在池中，通过块表索引 |
+| chunk | LMCache / PD | `chunk_size` 个 token（示例 256） | 传输与命中的单位，以 chunk key 命名 |
+| 页（page） | PD 传输缓冲 | 恰好容纳一个 chunk 的全部层（示例 36 MB） | 传输缓冲的分配单位，也是 RDMA 的传输单位 |
+
+换算关系：一个 chunk 等于 `chunk_size / block_size` 个 block（示例为 2 个）；一页等于一个 chunk。chunk 的边界是固定算术，第 `pos` 个 token 属于第 `pos // chunk_size` 个 chunk；block 的位置则由块表决定，不连续。
+
+**三块内存区域：**
+
+| 内存区域 | 所属 | 内部划分 | 存放内容 |
+| :-- | :-- | :-- | :-- |
+| vLLM 分页池 | vLLM | block | 服务期间的 KV。按请求分配，可被前缀缓存共享 |
+| PD 传输缓冲 | `AscendPDBackend` | 页 | 待发送或已到达待加载的 chunk，向传输通道注册 |
+| lmcache server L1 | lmcache server | server chunk | 持久化的 KV 缓存 |
+
+PD 直传的核心动作，就是在前两块内存之间搬运：P 侧把分散在分页池各块中的 KV **聚合**到连续的页，整页传给 D；D 侧再按自己的块表把页里的内容**写回**分页池。
+
+```text
+P 侧 vLLM 分页池（按块，块可分散）          PD 传输缓冲（按页，一页一个 chunk）
+ 每层一张量 [块数, 128, 8, 128]
+   块 17 → token   0..127  ┐
+   块 42 → token 128..255  ┘─ 聚合 ─▶ 页 5：[2, 36, 256, 1024]，即 K0 的全部层
+   块  3 → token 256..383  ┐
+   块 88 → token 384..511  ┘─ 聚合 ─▶ 页 9：[2, 36, 256, 1024]，即 K1 的全部层
+                                             │  RDMA，整页 36 MB
+                                             ▼
+                                  D 侧 PD 传输缓冲：页 12、页 13
+                                             │  写回（D 侧块表）
+                                             ▼
+                                  D 侧 vLLM 分页池：块 61、7、22、90
+```
+
+**三个换算公式：**
+
+| 问题 | 公式 | 位置 |
+| :-- | :-- | :-- |
+| token 属于哪个 chunk | `pos // chunk_size` | `token_database` |
+| token 在分页池中的槽位 | `block_ids[pos // block_size] * block_size + pos % block_size` | `pd_engine.py:783` |
+| 页的地址 | `缓冲基址 + 页号 × 页大小` | `buffer_config.py:91` |
+
+**各参数的来源：**
+
+| 参数 | 来源 |
+| :-- | :-- |
+| `block_size` | vLLM 配置 `cache_config.block_size`（`connector.py:1010`） |
+| `chunk_size` | `kv_connector_extra_config`，默认 256（`pd_engine.py:443`） |
+| 页大小 | 所有 KV 组的形状与 dtype 求和，`get_size_bytes`（`backend.py:226`） |
+| 页数 | `pd_buffer_size // 页大小`（`backend.py:231-234`） |
+
+示例数值：每个 token 每层 K、V 各 8 × 128 × 2 字节 = 2 KB，合计 4 KB；36 层共 144 KB。一个 block（128 token）为 18 MB，一个 chunk（256 token）即一页为 36 MB；`pd_buffer_size` 为 2 GB 时约容纳 55 页。
+
+**四条约束：**
+
+- 发送范围不能超出已分配的块：`end = min(end, len(block_ids) * block_size)`（`connector.py:1051`）。
+- PD chunk 必须整除 server chunk，否则账本分段与 L1 查询边界无法对齐（`connector.py:238`）。
+- 尾部不满一个 chunk 时，仍按整页分配，仅有效部分的形状收窄。
+- 混合模型的一页由注意力切片与状态槽两部分组成，其中状态槽仅在一批页的最后一页有效。
+
 ---
 
 ## 2. 代码构成
