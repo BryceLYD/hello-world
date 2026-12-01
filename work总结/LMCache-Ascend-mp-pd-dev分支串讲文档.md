@@ -36,8 +36,8 @@
 | 环节 | 60 分钟版 | 30 分钟版 |
 | :-- | --: | --: |
 | 背景与 7 个提交概览 | 8 | 4 |
-| 代码构成、IP 线处理与继承主干（图 2、图 4、图 12） | 7 | 5 |
-| 类图详解：后端 Mixin、账本、连接器（图 6、7、9） | 12 | 8 |
+| 代码构成、IP 线处理与继承主干（图 2、图 9、图 12） | 7 | 5 |
+| 类图详解：连接器、账本、后端 Mixin（图 4、5、7） | 12 | 8 |
 | 时序：单个请求的端到端流程（图 13 → 14） | 15 | 8 |
 | 代码走读：ledger、union walk、execute_pd_load | 10 | 3 |
 | 设计决策与注意事项 | 5 | 2 |
@@ -289,213 +289,266 @@ direction TB
 2. **组合主干**：`Conn` 拥有 `PDEngine`（worker 侧），`PDEngine` 拥有 `AscendPDBackend` + 若干 NPU 连接器，后端持有一个传输通道。
 3. **记账主干**：`Conn` 为每个请求维护一个 `RequestLedger`（scheduler 侧），用于确定各段 token 的 KV 来源。
 
-### 3.2 继承主干全图
+### 3.2 vLLM 连接器
 
-**定位**：汇总分支内全部 `class X(Y)` 关系。左侧为基类，右侧为子类。
-
-```mermaid
-classDiagram
-direction LR
-    class ABI["AllocatorBackendInterface<br/>IP 线 · 冻结 · 空存根"]
-    class PDB["PDBackend<br/>IP 线 · 冻结"]
-    class SM["AscendPDSenderMixin<br/>IP 线 · 已修改"]
-    class RM["AscendPDReceiverMixin<br/>IP 线 · 已修改"]
-    class APDB["AscendPDBackend<br/>IP 线 · 已修改"]
-    class BTC["BaseTransferChannel<br/>IP 线 · 冻结 · ABC"]
-    class BMBC["BaseMultiBufferChannel<br/>IP 线 · 未修改"]
-    class HC["HcclChannel<br/>IP 线 · 未修改"]
-    class HX["HixlChannel<br/>IP 线 · 未修改"]
-    class MC["MooncakeChannel<br/>新增"]
-    class GCI["GPUConnectorInterface<br/>IP 线 · 冻结 · ABC"]
-    class V2G["VLLMPagedMemGPUConnectorV2<br/>IP 线 · 冻结"]
-    class V2N["VLLMPagedMemNPUConnectorV2<br/>IP 线 · 未修改"]
-    class TD["TokenDatabase<br/>IP 线 · 冻结 · ABC"]
-    class CTD["ChunkedTokenDatabase<br/>IP 线 · 冻结"]
-    class MAI["MemoryAllocatorInterface<br/>dev"]
-    class PCG["PagedCpuGpuMemoryAllocator<br/>IP 线 · 冻结"]
-    class PTM["PagedTensorMemoryAllocator<br/>IP 线 · 冻结"]
-    class MO["MemoryObj<br/>dev · ABC"]
-    class TMO["TensorMemoryObj<br/>dev"]
-    class PMO["ProxyMemoryObj<br/>IP 线 · 未修改"]
-    class KW["KVConnectorBase_V1<br/>vLLM"]
-    class MPC["LMCacheMPConnector<br/>dev"]
-    class Conn["LMCacheAscendMPPDConnectorV1Dynamic<br/>新增"]
-    class MWM["LMCacheMPWorkerMetadata<br/>dev"]
-    class MMW["MPPDWorkerMetadata<br/>新增"]
-    class CEK["CacheEngineKey<br/>IP 线 · 冻结"]
-    class LCEK["LayerCacheEngineKey<br/>IP 线 · 冻结"]
-    class PMB["PDMsgBase<br/>IP 线 · 冻结"]
-    class AR["AllocRequest<br/>IP 线 · 冻结"]
-    class ARsp["AllocResponse<br/>IP 线 · 冻结"]
-    class AAR["AscendAllocRequest<br/>新增"]
-    class AARsp["AscendAllocResponse<br/>IP 线 · 未修改"]
-
-    ABI <|-- PDB
-    SM <|-- APDB : MRO 1
-    RM <|-- APDB : MRO 2
-    PDB <|-- APDB : MRO 3
-    BTC <|-- BMBC
-    BMBC <|-- HC
-    BMBC <|-- HX
-    BMBC <|-- MC
-    GCI <|-- V2G
-    V2G <|-- V2N
-    TD <|-- CTD
-    MAI <|-- PCG
-    MAI <|-- PTM
-    MO <|-- TMO
-    MO <|-- PMO
-    KW <|-- MPC
-    MPC <|-- Conn
-    MWM <|-- MMW
-    CEK <|-- LCEK
-    PMB <|-- AR
-    PMB <|-- ARsp
-    AR <|-- AAR
-    ARsp <|-- AARsp
-
-    style SM fill:#E8E8E8,stroke:#A93226,color:#111111,stroke-dasharray: 4 3,stroke-width:2px
-    style RM fill:#E8E8E8,stroke:#A93226,color:#111111,stroke-dasharray: 4 3,stroke-width:2px
-    style APDB fill:#E8E8E8,stroke:#A93226,color:#111111,stroke-dasharray: 4 3,stroke-width:2px
-    style MC fill:#DCEBFA,stroke:#1F6FB2,color:#111111
-    style AAR fill:#DCEBFA,stroke:#1F6FB2,color:#111111
-    style Conn fill:#DCEBFA,stroke:#1F6FB2,color:#111111
-    style MMW fill:#DCEBFA,stroke:#1F6FB2,color:#111111
-    style ABI fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
-    style PDB fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
-    style BTC fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
-    style GCI fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
-    style V2G fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
-    style TD fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
-    style CTD fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
-    style PCG fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
-    style PTM fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
-    style CEK fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
-    style LCEK fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
-    style PMB fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
-    style AR fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
-    style ARsp fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
-    style MAI fill:#DFF2E1,stroke:#2E8B57,color:#111111
-    style MO fill:#DFF2E1,stroke:#2E8B57,color:#111111
-    style TMO fill:#DFF2E1,stroke:#2E8B57,color:#111111
-    style KW fill:#DFF2E1,stroke:#2E8B57,color:#111111
-    style MPC fill:#DFF2E1,stroke:#2E8B57,color:#111111
-    style MWM fill:#DFF2E1,stroke:#2E8B57,color:#111111
-    style BMBC fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
-    style HC fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
-    style HX fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
-    style V2N fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
-    style PMO fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
-    style AARsp fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
-```
-
-*图 4　继承主干。*
-
-这张图有两点值得注意：
-
-- **子类最多的两个基类均来自冻结快照**：`PDBackend` 和 `BaseTransferChannel`，即冻结快照是整个实现的基础。
-- **本分支新增的继承仅三处**：`MooncakeChannel`（新增通道实现）、`AscendAllocRequest`（为冻结的 alloc 请求增加字段）、`MPPDWorkerMetadata`（为 dev 的 worker 上报增加字段）。其余均是将已有类的基类指向新的位置。
-
-### 3.3 传输通道层
-
-**定位**：图 3 右下角部分。
+**定位**：图 3 顶部的 `LMCacheAscendMPPDConnectorV1Dynamic`。它是本分支对外的唯一入口，vLLM 通过其钩子方法调用本分支功能。
 
 ```mermaid
 classDiagram
 direction TB
-    class BTC["BaseTransferChannel<br/>IP 线 · 冻结 v0.5.6 · channel_abstract.py"] {
-        +lazy_init_peer_connection(local_id, peer_id, peer_init_url, init_side_msg) InitSideRetMsgBase
-        +async_lazy_init_peer_connection(local_id, peer_id, peer_init_url, init_side_msg) InitSideRetMsgBase
-        +remote_xfer_handler_exists(peer_id) bool
-        +handle_init_side_msg(req) InitSideRetMsgBase
-        +send_init_side_msg(sock, msg) InitSideRetMsgBase
-        +get_local_mem_indices(objects) List~int~
-        +batched_write(objects, transfer_spec) int
-        +batched_read(buffers, transfer_spec) int
-        +close()
+    class KW["KVConnectorBase_V1<br/>vLLM"]
+    class MPC["LMCacheMPConnector<br/>lmcache dev · 提供 L1 路径全部能力"]
+    class Tracker["LMCacheMPRequestTracker<br/>lmcache dev · 继承自上游的请求跟踪器"]
+    class Conn["LMCacheAscendMPPDConnectorV1Dynamic<br/>新增 · lmcache_ascend_mp_pd_connector.py"] {
+        〔scheduler 侧状态〕
+        +_ledgers : dict of req_id to RequestLedger
+        +_pd_specs : dict of req_id to PDTransferSpec
+        +_pd_key_db : ChunkedTokenDatabase
+        +_pd_arrived : Set~str~
+        +_pd_landed : dict of req_id to int
+        +_pd_scheduled_reqs : Set~str~
+        +_pd_load_issued : Set~str~
+        +_pd_null_block_id : int
+        〔worker 侧状态〕
+        +_pd_engine : PDEngine
+        +_pd_kv_caches : list
+        +_pd_received : dict of req_id to int
+        +_pd_arrived_pending : list
+        +_pd_removed_pending : list
+        +_pd_loaded_pending : dict of req_id to int
+        +_pd_failed_blocks : Set~int~
+        +_pd_load_done : Set~str~
+        +_pd_recv_reported : Set~str~
+        〔配置开关〕
+        +_pd_save_policy : str
+        +_pd_store_through : bool
+        +_pd_alloc_check_l1 : bool
+        +_pd_pending_timeout : float
+        +_pd_peer_host : str
+        +_pd_peer_init_port : list
+        +_pd_peer_alloc_port : list
+        〔worker 钩子 7 个〕
+        +register_kv_caches(kv_caches)
+        +wait_for_save()
+        +start_load_kv(forward_context)
+        +get_finished(finished_req_ids)
+        +get_block_ids_with_load_errors() Set~int~
+        +build_connector_worker_meta() MPPDWorkerMetadata
+        +shutdown()
+        〔scheduler 钩子 5 个〕
+        +update_state_after_alloc(request, blocks, num_external_tokens)
+        +build_connector_meta(scheduler_output)
+        +update_connector_output(connector_output)
+        +get_num_new_matched_tokens(request, num_computed_tokens)
+        +request_finished(request, block_ids)
     }
-    class BMBC["BaseMultiBufferChannel<br/>IP 线 · 只改 import · base_channel.py"] {
-        +role : str
-        +page_size : int
-        +peer_init_url : str
-        +zmq_context
-        +mem_handles : List~MemHandleMeta~
-        +side_channels : List of sockets
-        +running_threads : List of threads
-        +_register_buffers(buffers)*
-        +_handle_init_msg(req)*
-        +_make_error_response()*
-        +get_local_buffer_refs(objects) uuids and indexes
-        +_init_side_channels() 启动守护线程
-        +_init_loop() REP 循环，处理握手请求
-        +_resolve_transfer_addrs(remote_buffers, transfer_spec) List~int~
-    }
-    class HC["HcclChannel<br/>IP 线 · 只改 import · hccl_channel.py"] {
-        +_register_buffers(buffers)
-        +lazy_init_peer_connection(...)
-        +_handle_init_msg(req)
-        +batched_write(objects, spec) int
-        +batched_read(buffers, spec) int
-        +submit_batched_read(...)
-        +use_host_staging : bool
-    }
-    class HX["HixlChannel<br/>IP 线 · 只改 import · hixl_channel.py"] {
-        +_register_buffers(buffers)
-        +lazy_init_peer_connection(...)
-        +_handle_init_msg(req)
-        +batched_write(objects, spec) int
-        +batched_read(buffers, spec) int
-    }
-    class MC["MooncakeChannel<br/>新增 · mooncake_channel.py"] {
-        +remote_engine_dict : peer_id to engine_name
-        +remote_peer_buffers : peer_id to RemotePeerBufferList
-        +engine
-        +engine_name : str
-        +_register_buffers(buffers)
-        +_connect_to_peer(peer_id, engine_name)
-        +_store_remote_mem_info(peer_id, buffers)
-        +_make_buffer_infos() List~PeerBufferInfo~
-        +lazy_init_peer_connection(...)
-        +_handle_init_msg(req)
-        +_build_transfer_args(items, spec)
-        +batched_write(objects, spec) int
-        +batched_read(buffers, spec) int
-        +async_batched_read(buffers, spec) int
-        +async_batched_write(objects, spec) 未实现，抛出 NotImplementedError
-        +close()
-    }
-    class Buffers["buffer_config.py · 既有"] {
-        +BufferConfig
-        +BufferType
-        +MemHandleMeta
-        +PeerBufferInfo
-        +RemotePeerBufferList
-    }
-    BTC <|-- BMBC
-    BMBC <|-- HC
-    BMBC <|-- HX
-    BMBC <|-- MC
-    BMBC o-- Buffers : buffers 注册表
-    MC o-- Buffers : mem_handles 与对端缓冲表
+    KW <|-- MPC
+    MPC <|-- Conn
+    Conn ..> Tracker : 读取 num_lmcache_hit_tokens 等
+    Conn ..> PDEngine : worker 侧
+    Conn ..> RequestLedger : scheduler 侧
 
-    style MC fill:#DCEBFA,stroke:#1F6FB2,color:#111111
-    style BTC fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
-    style BMBC fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
-    style HC fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
-    style HX fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
-    style Buffers fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
+    style Conn fill:#DCEBFA,stroke:#1F6FB2,color:#111111
+    style MPC fill:#DFF2E1,stroke:#2E8B57,color:#111111
+    style KW fill:#DFF2E1,stroke:#2E8B57,color:#111111
+    style Tracker fill:#DFF2E1,stroke:#2E8B57,color:#111111
 ```
 
-*图 5　传输通道层。带 `*` 的是抽象方法，子类必须实现。*
+*图 4　vLLM 连接器。12 个公开钩子 = worker 侧 7 个 + scheduler 侧 5 个。*
 
-要点：
+**12 个钩子一览**
 
-- **模板方法模式**：`BaseMultiBufferChannel.__init__` 固定了流程——注册缓冲区 → 启动 init 侧信道线程；三个具体通道实现其中的抽象方法（`_register_buffers`、`_handle_init_msg`、`_make_error_response`、`lazy_init_peer_connection`）。
-- **多缓冲区**：一条通道上同时注册 CPU 和 NPU 两块缓冲。这样发送端可以从主机内存发（`pd_use_cpu_offload`），接收端直接落到设备内存。
-- **地址以 `(uuid, 页号)` 定位，而非直接使用裸地址**：对端缓冲表中每块缓冲有独立的 uuid 和页大小，发送端通过 `RemotePeerBufferList.resolve_addr(uuid, page_index)` 解析远端地址（`base_channel.py:230-256`）。这是一条通道挂载多块缓冲的前提，PD 协议中的 `AscendAllocResponse.remote_buffer_uuids`（既有字段）即为此设计。
-- **Mooncake 通道的约束**：仅实现同步的 `batched_write / batched_read`（`async_batched_read` 内部为同步实现），`async_batched_write` 未实现、调用即抛出异常。因此该通道仅适用于 PD 的 push/pull，**不能用于 P2P KV 共享**。
+| 钩子 | 进程 | 行号 | 做了什么 |
+| :-- | :-- | :-: | :-- |
+| `register_kv_caches` | worker | 307 | 保存 KV 张量 → `engine.assemble()` → 附加 L1 探针 |
+| `wait_for_save` | worker | 398 | 先执行上游 L1 存储（`pd_only` 时临时移除 PD 请求的 STORE），再执行 `pd_send_instructions` |
+| `start_load_kv` | worker | 468 | 先执行上游 L1 取回；再提取到达 key、统计到达前缀、执行 `pd_load_instructions` |
+| `get_finished` | worker | 581 | 把 PD 加载完成的请求并入 `recving` 上报 |
+| `get_block_ids_with_load_errors` | worker | 626 | 把 PD 加载失败的块报给 vLLM 重算 |
+| `build_connector_worker_meta` | worker | 633 | 封装为 `MPPDWorkerMetadata` 上报；兼容 dev 返回 `None` 的情况 |
+| `shutdown` | worker | 665 | 关闭 `PDEngine` |
+| `update_state_after_alloc` | scheduler | 675 | 记录 null block id；构建发货单 |
+| `build_connector_meta` | scheduler | 714 | 记录已调度的请求；producer 生成发送指令；consumer 生成加载指令并注入 store-through |
+| `update_connector_output` | scheduler | 739 | 处理 worker 上报：到达集合、landed 前缀、`pd_tokens` 记入账本；过滤迟到的 `finished_recving` |
+| `get_num_new_matched_tokens` | scheduler | 801 | **合并查询**：上游 L1 结果 + PD union walk → 账本 → `external_tokens` |
+| `request_finished` | scheduler | 864 | 清理账本、发货单及各类集合 |
 
-### 3.4 PD 后端层：Mixin + MRO
+### 3.3 纯逻辑层：账本与几何
+
+**定位**：图 3 的 `RequestLedger` 和 `KVGroupGeometry`。这两个模块**仅依赖 torch（几何）或无外部依赖（账本）**，便于单元测试，也适合先行说明规则，再介绍其使用方。
+
+```mermaid
+classDiagram
+direction LR
+    class KVSource {
+        <<enumeration>>
+        APC
+        L1
+        PD_IN
+    }
+    class Segment {
+        +start : int
+        +end : int 左闭右开
+        +source : KVSource
+        +__post_init__() end 小于 start 时抛出异常
+    }
+    class RequestLedger {
+        +request_id : str
+        +apc_tokens : int 引擎前缀缓存覆盖
+        +l1_tokens : int 本地 L1 命中
+        +pd_tokens : int L1 与 PD 到达范围的并集到达点
+        +segments : List~Segment~
+        +update_coverage(apc_tokens, l1_tokens, pd_tokens)
+        -_resolve_segments() 整体重新计算分段
+        +external_tokens : int 上报给引擎的外部命中数
+        +segments_for_source(source) List~Segment~
+        +pd_receive_segments() List~Segment~
+        +describe() str 日志用
+    }
+    class KGG["KVGroupGeometry<br/>frozen dataclass"] {
+        +layer_indices : Tuple~int~
+        +layer_names : Tuple~str~
+        +shape : torch.Size
+        +dtype : torch.dtype
+        +recurrent : bool
+        +mla : bool
+        +page_size_bytes : int
+        +num_layers : int
+    }
+    class GFn["group_geometry.py 模块级函数"] {
+        +build_group_geometries(kv_caches, kv_dtype, chunk_size) List 或 None
+        +flat_state_page_view(entry, region_bytes) List
+        -_raw_page_view_bytes(entry)
+        -_attention_geometry(entry)
+        -_mla_plane_geometry(entry)
+        -_state_list_page_bytes(entry, name)
+    }
+    KVSource --> Segment : source
+    Segment "0..*" --> "1" RequestLedger : segments
+    GFn ..> KGG : 产出
+    RequestLedger ..> KVSource : 优先级
+
+    style KVSource fill:#DCEBFA,stroke:#1F6FB2,color:#111111
+    style Segment fill:#DCEBFA,stroke:#1F6FB2,color:#111111
+    style RequestLedger fill:#DCEBFA,stroke:#1F6FB2,color:#111111
+    style KGG fill:#DCEBFA,stroke:#1F6FB2,color:#111111
+    style GFn fill:#DCEBFA,stroke:#1F6FB2,color:#111111
+```
+
+*图 5　纯逻辑层。*
+
+- **`RequestLedger`**：将三个"从 token 0 起累计的覆盖长度"转换为一组互不重叠的分段，固定优先级 **APC > L1 > PD_IN**（开销更低的来源优先，且每段 token 仅归属一个来源）。它是 scheduler 侧状态，本身不搬运任何 KV。
+- **`KVGroupGeometry`**：一个引擎 KV 组的存储几何。注意力组每个 chunk 一个对象，形状 `[layers, 2, chunk, H, D]`；recurrent 组每个状态页一个对象，形状 `[layers, page_size_bytes]` 的 `uint8` 不透明字节。
+- **几何模块是纯函数分类器**：输入 vLLM 注册的 KV 张量，输出每个组一份几何信息；任何无法分类的条目 → 整体返回 `None`，调用方回退至旧的按模型配置推导的路径。**该模块不做任何推测。**
+
+### 3.4 PD 引擎层
+
+**定位**：图 3 的 `PDEngine`——它把后端、NPU 连接器、chunk 数据库装配起来，并承接连接器的两个入口：`execute_send`（P 侧）和 `execute_pd_load`（D 侧）。
+
+```mermaid
+classDiagram
+direction TB
+    class Engine["PDEngine<br/>新增 · pd_engine.py"] {
+        +pd_role : str
+        +chunk_size : int
+        +save_unfull_chunk : bool
+        +save_policy : str
+        +_config : SimpleNamespace
+        +backend : AscendPDBackend
+        +metadata : LMCacheMetadata
+        +token_db : ChunkedTokenDatabase
+        +fmt : MemoryFormat
+        +kv_group_geometries : List~KVGroupGeometry~
+        +npu_connector : VLLMPagedMemNPUConnectorV2
+        +npu_connectors : List~VLLMPagedMemNPUConnectorV2~
+        +assembled : bool
+        +_l1_oracle : L1QueryOracle
+        +_reported_keys : Set~str~
+        +_removed_pending : Set~str~
+        +maybe_create(vllm_config, role) PDEngine
+        -_build_config_shim() SimpleNamespace
+        +assemble(kv_caches)
+        +execute_send(instr, kvcaches) P 侧
+        +_resolve_group_layout(req_id, group_block_ids)
+        +_gather_multi_attn(...)
+        +_scatter_multi_attn(...)
+        +_gather_state_pages(...)
+        +_scatter_state_pages(...)
+        +received_prefix_tokens(token_ids) int
+        +expected_prefix_tokens(num_tokens) int
+        +drain_arrived_keys() List~str~
+        +drain_removed_keys() List~str~
+        +execute_pd_load(instr, kvcaches) D 侧
+        +attach_l1_oracle(oracle)
+        +close()
+    }
+    class Spec["PDTransferSpec<br/>发货单 · dataclass"] {
+        +req_id : str
+        +receiver_host : str
+        +receiver_init_port : list
+        +receiver_alloc_port : list
+        +num_prompt_tokens : int
+        +sent_end : int
+    }
+    class Send["PDSendInstruction<br/>发送指令 · dataclass"] {
+        +req_id, receiver_host
+        +receiver_init_port, receiver_alloc_port
+        +token_ids, block_ids, group_block_ids
+        +block_size, start, end
+        +is_last_prefill : bool
+    }
+    class Load["PDLoadInstruction<br/>加载指令 · dataclass"] {
+        +request_id, token_ids
+        +block_ids, group_block_ids
+        +block_size, start, end
+        +null_block_id
+    }
+    class MMW["MPPDWorkerMetadata<br/>worker 上报 · dataclass"] {
+        +pd_received : dict
+        +pd_arrived_keys : list
+        +pd_loaded : dict
+        +pd_removed_keys : list
+        +aggregate(other) MPPDWorkerMetadata
+    }
+    class Oracle["L1QueryOracle"]
+    class View["_ObjTensorView<br/>组合对象中单组切片的最小接口封装"]
+    class Fn["build_pd_chunk_db(vllm_config, extra)<br/>模块级函数 · 三处共用"]
+    class Backend["AscendPDBackend"]
+    class NPU["VLLMPagedMemNPUConnectorV2"]
+    class TD["ChunkedTokenDatabase<br/>IP 线 · 冻结"]
+
+    Spec ..> Send : 派生
+    Engine ..> Send : 执行
+    Engine ..> Load : 执行
+    Engine ..> View : 多注意力组时使用
+    Engine ..> Fn : assemble 时调用
+    Engine *-- Backend
+    Engine *-- NPU
+    Engine *-- TD
+    Engine o-- Oracle : 可选
+    class Conn2["LMCacheAscendMPPDConnectorV1Dynamic"]
+    Conn2 ..> Fn : scheduler 侧同样用于计算 key
+
+    style Engine fill:#DCEBFA,stroke:#1F6FB2,color:#111111
+    style Spec fill:#DCEBFA,stroke:#1F6FB2,color:#111111
+    style Send fill:#DCEBFA,stroke:#1F6FB2,color:#111111
+    style Load fill:#DCEBFA,stroke:#1F6FB2,color:#111111
+    style MMW fill:#DCEBFA,stroke:#1F6FB2,color:#111111
+    style Oracle fill:#DCEBFA,stroke:#1F6FB2,color:#111111
+    style View fill:#DCEBFA,stroke:#1F6FB2,color:#111111
+    style Fn fill:#DCEBFA,stroke:#1F6FB2,color:#111111
+```
+
+*图 6　PD 引擎与其 5 个数据类。*
+
+读图要点：
+
+- **三个 dataclass 即两个进程之间传递的指令**。`PDSendInstruction` / `PDLoadInstruction` 由 scheduler 进程生成，随 vLLM metadata 下发到 worker 进程。
+- **`PDSendInstruction` 复用为传输参数**：它同时作为 sender mixin 的 `transfer_spec`——后者通过 `getattr(transfer_spec, "token_ids")`、`transfer_spec.receiver_init_port[self.tp_rank]` 等**属性名**读取（`sender_mixin.py:369-379, 416-417`）。修改字段名时两侧必须同步修改。
+- **`build_pd_chunk_db` 是 key 的唯一来源**：P 侧 worker 计算发送 key、D 侧 worker 记录到达、D 侧 scheduler 遍历到达集合，三处必须对相同 token 计算出逐字节一致的 `CacheEngineKey`，因此均通过该函数、基于同一份配置构建。
+- **一个注意力组一个 NPU 连接器实例**（`npu_connectors` 列表），因为各实例缓存独立的 KV 指针表；recurrent 组仅拷贝不透明字节，不需要实例。
+
+### 3.5 PD 后端层：Mixin + MRO
 
 **定位**：图 3 中 `AscendPDBackend` 的展开，共四个类。
 
@@ -597,7 +650,7 @@ direction TB
     style Alloc fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
 ```
 
-*图 6　PD 后端：Mixin 组合。三个基类的顺序就是 MRO 顺序。*
+*图 7　PD 后端：Mixin 组合。三个基类的顺序就是 MRO 顺序。*
 
 #### 方法覆盖关系
 
@@ -635,264 +688,211 @@ MRO：`AscendPDBackend → AscendPDSenderMixin → AscendPDReceiverMixin → PDB
 - **`AscendPDBackend.__init__` 未调用 `PDBackend.__init__`**。其自行完成 `running / tp_rank / pd_config / data / data_lock / memory_allocator / zmq_context` 等全部状态的初始化（`backend.py:69-209`），随后按角色调用 `_init_sender()` 或 `_init_receiver()`。阅读时需注意父类构造函数并未执行。
 - **`_init_receiver` 中启动的线程执行的是 mixin 的 `_mem_alloc_loop`**。因为 `threading.Thread(target=self._mem_alloc_loop)` 中的 `self._mem_alloc_loop` 按整个对象的 MRO 解析，而非按定义所在的类。
 
-### 3.5 纯逻辑层：账本与几何
+### 3.6 传输通道层
 
-**定位**：图 3 的 `RequestLedger` 和 `KVGroupGeometry`。这两个模块**仅依赖 torch（几何）或无外部依赖（账本）**，便于单元测试，也适合先行说明规则，再介绍其使用方。
+**定位**：图 3 右下角部分。
+
+```mermaid
+classDiagram
+direction TB
+    class BTC["BaseTransferChannel<br/>IP 线 · 冻结 v0.5.6 · channel_abstract.py"] {
+        +lazy_init_peer_connection(local_id, peer_id, peer_init_url, init_side_msg) InitSideRetMsgBase
+        +async_lazy_init_peer_connection(local_id, peer_id, peer_init_url, init_side_msg) InitSideRetMsgBase
+        +remote_xfer_handler_exists(peer_id) bool
+        +handle_init_side_msg(req) InitSideRetMsgBase
+        +send_init_side_msg(sock, msg) InitSideRetMsgBase
+        +get_local_mem_indices(objects) List~int~
+        +batched_write(objects, transfer_spec) int
+        +batched_read(buffers, transfer_spec) int
+        +close()
+    }
+    class BMBC["BaseMultiBufferChannel<br/>IP 线 · 只改 import · base_channel.py"] {
+        +role : str
+        +page_size : int
+        +peer_init_url : str
+        +zmq_context
+        +mem_handles : List~MemHandleMeta~
+        +side_channels : List of sockets
+        +running_threads : List of threads
+        +_register_buffers(buffers)*
+        +_handle_init_msg(req)*
+        +_make_error_response()*
+        +get_local_buffer_refs(objects) uuids and indexes
+        +_init_side_channels() 启动守护线程
+        +_init_loop() REP 循环，处理握手请求
+        +_resolve_transfer_addrs(remote_buffers, transfer_spec) List~int~
+    }
+    class HC["HcclChannel<br/>IP 线 · 只改 import · hccl_channel.py"] {
+        +_register_buffers(buffers)
+        +lazy_init_peer_connection(...)
+        +_handle_init_msg(req)
+        +batched_write(objects, spec) int
+        +batched_read(buffers, spec) int
+        +submit_batched_read(...)
+        +use_host_staging : bool
+    }
+    class HX["HixlChannel<br/>IP 线 · 只改 import · hixl_channel.py"] {
+        +_register_buffers(buffers)
+        +lazy_init_peer_connection(...)
+        +_handle_init_msg(req)
+        +batched_write(objects, spec) int
+        +batched_read(buffers, spec) int
+    }
+    class MC["MooncakeChannel<br/>新增 · mooncake_channel.py"] {
+        +remote_engine_dict : peer_id to engine_name
+        +remote_peer_buffers : peer_id to RemotePeerBufferList
+        +engine
+        +engine_name : str
+        +_register_buffers(buffers)
+        +_connect_to_peer(peer_id, engine_name)
+        +_store_remote_mem_info(peer_id, buffers)
+        +_make_buffer_infos() List~PeerBufferInfo~
+        +lazy_init_peer_connection(...)
+        +_handle_init_msg(req)
+        +_build_transfer_args(items, spec)
+        +batched_write(objects, spec) int
+        +batched_read(buffers, spec) int
+        +async_batched_read(buffers, spec) int
+        +async_batched_write(objects, spec) 未实现，抛出 NotImplementedError
+        +close()
+    }
+    class Buffers["buffer_config.py · 既有"] {
+        +BufferConfig
+        +BufferType
+        +MemHandleMeta
+        +PeerBufferInfo
+        +RemotePeerBufferList
+    }
+    BTC <|-- BMBC
+    BMBC <|-- HC
+    BMBC <|-- HX
+    BMBC <|-- MC
+    BMBC o-- Buffers : buffers 注册表
+    MC o-- Buffers : mem_handles 与对端缓冲表
+
+    style MC fill:#DCEBFA,stroke:#1F6FB2,color:#111111
+    style BTC fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
+    style BMBC fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
+    style HC fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
+    style HX fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
+    style Buffers fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
+```
+
+*图 8　传输通道层。带 `*` 的是抽象方法，子类必须实现。*
+
+要点：
+
+- **模板方法模式**：`BaseMultiBufferChannel.__init__` 固定了流程——注册缓冲区 → 启动 init 侧信道线程；三个具体通道实现其中的抽象方法（`_register_buffers`、`_handle_init_msg`、`_make_error_response`、`lazy_init_peer_connection`）。
+- **多缓冲区**：一条通道上同时注册 CPU 和 NPU 两块缓冲。这样发送端可以从主机内存发（`pd_use_cpu_offload`），接收端直接落到设备内存。
+- **地址以 `(uuid, 页号)` 定位，而非直接使用裸地址**：对端缓冲表中每块缓冲有独立的 uuid 和页大小，发送端通过 `RemotePeerBufferList.resolve_addr(uuid, page_index)` 解析远端地址（`base_channel.py:230-256`）。这是一条通道挂载多块缓冲的前提，PD 协议中的 `AscendAllocResponse.remote_buffer_uuids`（既有字段）即为此设计。
+- **Mooncake 通道的约束**：仅实现同步的 `batched_write / batched_read`（`async_batched_read` 内部为同步实现），`async_batched_write` 未实现、调用即抛出异常。因此该通道仅适用于 PD 的 push/pull，**不能用于 P2P KV 共享**。
+
+### 3.7 继承主干全图
+
+**定位**：汇总分支内全部 `class X(Y)` 关系。左侧为基类，右侧为子类。
 
 ```mermaid
 classDiagram
 direction LR
-    class KVSource {
-        <<enumeration>>
-        APC
-        L1
-        PD_IN
-    }
-    class Segment {
-        +start : int
-        +end : int 左闭右开
-        +source : KVSource
-        +__post_init__() end 小于 start 时抛出异常
-    }
-    class RequestLedger {
-        +request_id : str
-        +apc_tokens : int 引擎前缀缓存覆盖
-        +l1_tokens : int 本地 L1 命中
-        +pd_tokens : int L1 与 PD 到达范围的并集到达点
-        +segments : List~Segment~
-        +update_coverage(apc_tokens, l1_tokens, pd_tokens)
-        -_resolve_segments() 整体重新计算分段
-        +external_tokens : int 上报给引擎的外部命中数
-        +segments_for_source(source) List~Segment~
-        +pd_receive_segments() List~Segment~
-        +describe() str 日志用
-    }
-    class KGG["KVGroupGeometry<br/>frozen dataclass"] {
-        +layer_indices : Tuple~int~
-        +layer_names : Tuple~str~
-        +shape : torch.Size
-        +dtype : torch.dtype
-        +recurrent : bool
-        +mla : bool
-        +page_size_bytes : int
-        +num_layers : int
-    }
-    class GFn["group_geometry.py 模块级函数"] {
-        +build_group_geometries(kv_caches, kv_dtype, chunk_size) List 或 None
-        +flat_state_page_view(entry, region_bytes) List
-        -_raw_page_view_bytes(entry)
-        -_attention_geometry(entry)
-        -_mla_plane_geometry(entry)
-        -_state_list_page_bytes(entry, name)
-    }
-    KVSource --> Segment : source
-    Segment "0..*" --> "1" RequestLedger : segments
-    GFn ..> KGG : 产出
-    RequestLedger ..> KVSource : 优先级
-
-    style KVSource fill:#DCEBFA,stroke:#1F6FB2,color:#111111
-    style Segment fill:#DCEBFA,stroke:#1F6FB2,color:#111111
-    style RequestLedger fill:#DCEBFA,stroke:#1F6FB2,color:#111111
-    style KGG fill:#DCEBFA,stroke:#1F6FB2,color:#111111
-    style GFn fill:#DCEBFA,stroke:#1F6FB2,color:#111111
-```
-
-*图 7　纯逻辑层。*
-
-- **`RequestLedger`**：将三个"从 token 0 起累计的覆盖长度"转换为一组互不重叠的分段，固定优先级 **APC > L1 > PD_IN**（开销更低的来源优先，且每段 token 仅归属一个来源）。它是 scheduler 侧状态，本身不搬运任何 KV。
-- **`KVGroupGeometry`**：一个引擎 KV 组的存储几何。注意力组每个 chunk 一个对象，形状 `[layers, 2, chunk, H, D]`；recurrent 组每个状态页一个对象，形状 `[layers, page_size_bytes]` 的 `uint8` 不透明字节。
-- **几何模块是纯函数分类器**：输入 vLLM 注册的 KV 张量，输出每个组一份几何信息；任何无法分类的条目 → 整体返回 `None`，调用方回退至旧的按模型配置推导的路径。**该模块不做任何推测。**
-
-### 3.6 PD 引擎层
-
-**定位**：图 3 的 `PDEngine`——它把后端、NPU 连接器、chunk 数据库装配起来，并承接连接器的两个入口：`execute_send`（P 侧）和 `execute_pd_load`（D 侧）。
-
-```mermaid
-classDiagram
-direction TB
-    class Engine["PDEngine<br/>新增 · pd_engine.py"] {
-        +pd_role : str
-        +chunk_size : int
-        +save_unfull_chunk : bool
-        +save_policy : str
-        +_config : SimpleNamespace
-        +backend : AscendPDBackend
-        +metadata : LMCacheMetadata
-        +token_db : ChunkedTokenDatabase
-        +fmt : MemoryFormat
-        +kv_group_geometries : List~KVGroupGeometry~
-        +npu_connector : VLLMPagedMemNPUConnectorV2
-        +npu_connectors : List~VLLMPagedMemNPUConnectorV2~
-        +assembled : bool
-        +_l1_oracle : L1QueryOracle
-        +_reported_keys : Set~str~
-        +_removed_pending : Set~str~
-        +maybe_create(vllm_config, role) PDEngine
-        -_build_config_shim() SimpleNamespace
-        +assemble(kv_caches)
-        +execute_send(instr, kvcaches) P 侧
-        +_resolve_group_layout(req_id, group_block_ids)
-        +_gather_multi_attn(...)
-        +_scatter_multi_attn(...)
-        +_gather_state_pages(...)
-        +_scatter_state_pages(...)
-        +received_prefix_tokens(token_ids) int
-        +expected_prefix_tokens(num_tokens) int
-        +drain_arrived_keys() List~str~
-        +drain_removed_keys() List~str~
-        +execute_pd_load(instr, kvcaches) D 侧
-        +attach_l1_oracle(oracle)
-        +close()
-    }
-    class Spec["PDTransferSpec<br/>发货单 · dataclass"] {
-        +req_id : str
-        +receiver_host : str
-        +receiver_init_port : list
-        +receiver_alloc_port : list
-        +num_prompt_tokens : int
-        +sent_end : int
-    }
-    class Send["PDSendInstruction<br/>发送指令 · dataclass"] {
-        +req_id, receiver_host
-        +receiver_init_port, receiver_alloc_port
-        +token_ids, block_ids, group_block_ids
-        +block_size, start, end
-        +is_last_prefill : bool
-    }
-    class Load["PDLoadInstruction<br/>加载指令 · dataclass"] {
-        +request_id, token_ids
-        +block_ids, group_block_ids
-        +block_size, start, end
-        +null_block_id
-    }
-    class MMW["MPPDWorkerMetadata<br/>worker 上报 · dataclass"] {
-        +pd_received : dict
-        +pd_arrived_keys : list
-        +pd_loaded : dict
-        +pd_removed_keys : list
-        +aggregate(other) MPPDWorkerMetadata
-    }
-    class Oracle["L1QueryOracle"]
-    class View["_ObjTensorView<br/>组合对象中单组切片的最小接口封装"]
-    class Fn["build_pd_chunk_db(vllm_config, extra)<br/>模块级函数 · 三处共用"]
-    class Backend["AscendPDBackend"]
-    class NPU["VLLMPagedMemNPUConnectorV2"]
-    class TD["ChunkedTokenDatabase<br/>IP 线 · 冻结"]
-
-    Spec ..> Send : 派生
-    Engine ..> Send : 执行
-    Engine ..> Load : 执行
-    Engine ..> View : 多注意力组时使用
-    Engine ..> Fn : assemble 时调用
-    Engine *-- Backend
-    Engine *-- NPU
-    Engine *-- TD
-    Engine o-- Oracle : 可选
-    class Conn2["LMCacheAscendMPPDConnectorV1Dynamic"]
-    Conn2 ..> Fn : scheduler 侧同样用于计算 key
-
-    style Engine fill:#DCEBFA,stroke:#1F6FB2,color:#111111
-    style Spec fill:#DCEBFA,stroke:#1F6FB2,color:#111111
-    style Send fill:#DCEBFA,stroke:#1F6FB2,color:#111111
-    style Load fill:#DCEBFA,stroke:#1F6FB2,color:#111111
-    style MMW fill:#DCEBFA,stroke:#1F6FB2,color:#111111
-    style Oracle fill:#DCEBFA,stroke:#1F6FB2,color:#111111
-    style View fill:#DCEBFA,stroke:#1F6FB2,color:#111111
-    style Fn fill:#DCEBFA,stroke:#1F6FB2,color:#111111
-```
-
-*图 8　PD 引擎与其 5 个数据类。*
-
-读图要点：
-
-- **三个 dataclass 即两个进程之间传递的指令**。`PDSendInstruction` / `PDLoadInstruction` 由 scheduler 进程生成，随 vLLM metadata 下发到 worker 进程。
-- **`PDSendInstruction` 复用为传输参数**：它同时作为 sender mixin 的 `transfer_spec`——后者通过 `getattr(transfer_spec, "token_ids")`、`transfer_spec.receiver_init_port[self.tp_rank]` 等**属性名**读取（`sender_mixin.py:369-379, 416-417`）。修改字段名时两侧必须同步修改。
-- **`build_pd_chunk_db` 是 key 的唯一来源**：P 侧 worker 计算发送 key、D 侧 worker 记录到达、D 侧 scheduler 遍历到达集合，三处必须对相同 token 计算出逐字节一致的 `CacheEngineKey`，因此均通过该函数、基于同一份配置构建。
-- **一个注意力组一个 NPU 连接器实例**（`npu_connectors` 列表），因为各实例缓存独立的 KV 指针表；recurrent 组仅拷贝不透明字节，不需要实例。
-
-### 3.7 vLLM 连接器
-
-**定位**：图 3 顶部的 `LMCacheAscendMPPDConnectorV1Dynamic`。它是本分支对外的唯一入口，vLLM 通过其钩子方法调用本分支功能。
-
-```mermaid
-classDiagram
-direction TB
+    class ABI["AllocatorBackendInterface<br/>IP 线 · 冻结 · 空存根"]
+    class PDB["PDBackend<br/>IP 线 · 冻结"]
+    class SM["AscendPDSenderMixin<br/>IP 线 · 已修改"]
+    class RM["AscendPDReceiverMixin<br/>IP 线 · 已修改"]
+    class APDB["AscendPDBackend<br/>IP 线 · 已修改"]
+    class BTC["BaseTransferChannel<br/>IP 线 · 冻结 · ABC"]
+    class BMBC["BaseMultiBufferChannel<br/>IP 线 · 未修改"]
+    class HC["HcclChannel<br/>IP 线 · 未修改"]
+    class HX["HixlChannel<br/>IP 线 · 未修改"]
+    class MC["MooncakeChannel<br/>新增"]
+    class GCI["GPUConnectorInterface<br/>IP 线 · 冻结 · ABC"]
+    class V2G["VLLMPagedMemGPUConnectorV2<br/>IP 线 · 冻结"]
+    class V2N["VLLMPagedMemNPUConnectorV2<br/>IP 线 · 未修改"]
+    class TD["TokenDatabase<br/>IP 线 · 冻结 · ABC"]
+    class CTD["ChunkedTokenDatabase<br/>IP 线 · 冻结"]
+    class MAI["MemoryAllocatorInterface<br/>dev"]
+    class PCG["PagedCpuGpuMemoryAllocator<br/>IP 线 · 冻结"]
+    class PTM["PagedTensorMemoryAllocator<br/>IP 线 · 冻结"]
+    class MO["MemoryObj<br/>dev · ABC"]
+    class TMO["TensorMemoryObj<br/>dev"]
+    class PMO["ProxyMemoryObj<br/>IP 线 · 未修改"]
     class KW["KVConnectorBase_V1<br/>vLLM"]
-    class MPC["LMCacheMPConnector<br/>lmcache dev · 提供 L1 路径全部能力"]
-    class Tracker["LMCacheMPRequestTracker<br/>lmcache dev · 继承自上游的请求跟踪器"]
-    class Conn["LMCacheAscendMPPDConnectorV1Dynamic<br/>新增 · lmcache_ascend_mp_pd_connector.py"] {
-        〔scheduler 侧状态〕
-        +_ledgers : dict of req_id to RequestLedger
-        +_pd_specs : dict of req_id to PDTransferSpec
-        +_pd_key_db : ChunkedTokenDatabase
-        +_pd_arrived : Set~str~
-        +_pd_landed : dict of req_id to int
-        +_pd_scheduled_reqs : Set~str~
-        +_pd_load_issued : Set~str~
-        +_pd_null_block_id : int
-        〔worker 侧状态〕
-        +_pd_engine : PDEngine
-        +_pd_kv_caches : list
-        +_pd_received : dict of req_id to int
-        +_pd_arrived_pending : list
-        +_pd_removed_pending : list
-        +_pd_loaded_pending : dict of req_id to int
-        +_pd_failed_blocks : Set~int~
-        +_pd_load_done : Set~str~
-        +_pd_recv_reported : Set~str~
-        〔配置开关〕
-        +_pd_save_policy : str
-        +_pd_store_through : bool
-        +_pd_alloc_check_l1 : bool
-        +_pd_pending_timeout : float
-        +_pd_peer_host : str
-        +_pd_peer_init_port : list
-        +_pd_peer_alloc_port : list
-        〔worker 钩子 7 个〕
-        +register_kv_caches(kv_caches)
-        +wait_for_save()
-        +start_load_kv(forward_context)
-        +get_finished(finished_req_ids)
-        +get_block_ids_with_load_errors() Set~int~
-        +build_connector_worker_meta() MPPDWorkerMetadata
-        +shutdown()
-        〔scheduler 钩子 5 个〕
-        +update_state_after_alloc(request, blocks, num_external_tokens)
-        +build_connector_meta(scheduler_output)
-        +update_connector_output(connector_output)
-        +get_num_new_matched_tokens(request, num_computed_tokens)
-        +request_finished(request, block_ids)
-    }
+    class MPC["LMCacheMPConnector<br/>dev"]
+    class Conn["LMCacheAscendMPPDConnectorV1Dynamic<br/>新增"]
+    class MWM["LMCacheMPWorkerMetadata<br/>dev"]
+    class MMW["MPPDWorkerMetadata<br/>新增"]
+    class CEK["CacheEngineKey<br/>IP 线 · 冻结"]
+    class LCEK["LayerCacheEngineKey<br/>IP 线 · 冻结"]
+    class PMB["PDMsgBase<br/>IP 线 · 冻结"]
+    class AR["AllocRequest<br/>IP 线 · 冻结"]
+    class ARsp["AllocResponse<br/>IP 线 · 冻结"]
+    class AAR["AscendAllocRequest<br/>新增"]
+    class AARsp["AscendAllocResponse<br/>IP 线 · 未修改"]
+
+    ABI <|-- PDB
+    SM <|-- APDB : MRO 1
+    RM <|-- APDB : MRO 2
+    PDB <|-- APDB : MRO 3
+    BTC <|-- BMBC
+    BMBC <|-- HC
+    BMBC <|-- HX
+    BMBC <|-- MC
+    GCI <|-- V2G
+    V2G <|-- V2N
+    TD <|-- CTD
+    MAI <|-- PCG
+    MAI <|-- PTM
+    MO <|-- TMO
+    MO <|-- PMO
     KW <|-- MPC
     MPC <|-- Conn
-    Conn ..> Tracker : 读取 num_lmcache_hit_tokens 等
-    Conn ..> PDEngine : worker 侧
-    Conn ..> RequestLedger : scheduler 侧
+    MWM <|-- MMW
+    CEK <|-- LCEK
+    PMB <|-- AR
+    PMB <|-- ARsp
+    AR <|-- AAR
+    ARsp <|-- AARsp
 
+    style SM fill:#E8E8E8,stroke:#A93226,color:#111111,stroke-dasharray: 4 3,stroke-width:2px
+    style RM fill:#E8E8E8,stroke:#A93226,color:#111111,stroke-dasharray: 4 3,stroke-width:2px
+    style APDB fill:#E8E8E8,stroke:#A93226,color:#111111,stroke-dasharray: 4 3,stroke-width:2px
+    style MC fill:#DCEBFA,stroke:#1F6FB2,color:#111111
+    style AAR fill:#DCEBFA,stroke:#1F6FB2,color:#111111
     style Conn fill:#DCEBFA,stroke:#1F6FB2,color:#111111
-    style MPC fill:#DFF2E1,stroke:#2E8B57,color:#111111
+    style MMW fill:#DCEBFA,stroke:#1F6FB2,color:#111111
+    style ABI fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
+    style PDB fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
+    style BTC fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
+    style GCI fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
+    style V2G fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
+    style TD fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
+    style CTD fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
+    style PCG fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
+    style PTM fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
+    style CEK fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
+    style LCEK fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
+    style PMB fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
+    style AR fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
+    style ARsp fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
+    style MAI fill:#DFF2E1,stroke:#2E8B57,color:#111111
+    style MO fill:#DFF2E1,stroke:#2E8B57,color:#111111
+    style TMO fill:#DFF2E1,stroke:#2E8B57,color:#111111
     style KW fill:#DFF2E1,stroke:#2E8B57,color:#111111
-    style Tracker fill:#DFF2E1,stroke:#2E8B57,color:#111111
+    style MPC fill:#DFF2E1,stroke:#2E8B57,color:#111111
+    style MWM fill:#DFF2E1,stroke:#2E8B57,color:#111111
+    style BMBC fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
+    style HC fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
+    style HX fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
+    style V2N fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
+    style PMO fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
+    style AARsp fill:#E8E8E8,stroke:#777777,color:#111111,stroke-dasharray: 4 3
 ```
 
-*图 9　vLLM 连接器。12 个公开钩子 = worker 侧 7 个 + scheduler 侧 5 个。*
+*图 9　继承主干。*
 
-**12 个钩子一览**
+这张图有两点值得注意：
 
-| 钩子 | 进程 | 行号 | 做了什么 |
-| :-- | :-- | :-: | :-- |
-| `register_kv_caches` | worker | 307 | 保存 KV 张量 → `engine.assemble()` → 附加 L1 探针 |
-| `wait_for_save` | worker | 398 | 先执行上游 L1 存储（`pd_only` 时临时移除 PD 请求的 STORE），再执行 `pd_send_instructions` |
-| `start_load_kv` | worker | 468 | 先执行上游 L1 取回；再提取到达 key、统计到达前缀、执行 `pd_load_instructions` |
-| `get_finished` | worker | 581 | 把 PD 加载完成的请求并入 `recving` 上报 |
-| `get_block_ids_with_load_errors` | worker | 626 | 把 PD 加载失败的块报给 vLLM 重算 |
-| `build_connector_worker_meta` | worker | 633 | 封装为 `MPPDWorkerMetadata` 上报；兼容 dev 返回 `None` 的情况 |
-| `shutdown` | worker | 665 | 关闭 `PDEngine` |
-| `update_state_after_alloc` | scheduler | 675 | 记录 null block id；构建发货单 |
-| `build_connector_meta` | scheduler | 714 | 记录已调度的请求；producer 生成发送指令；consumer 生成加载指令并注入 store-through |
-| `update_connector_output` | scheduler | 739 | 处理 worker 上报：到达集合、landed 前缀、`pd_tokens` 记入账本；过滤迟到的 `finished_recving` |
-| `get_num_new_matched_tokens` | scheduler | 801 | **合并查询**：上游 L1 结果 + PD union walk → 账本 → `external_tokens` |
-| `request_finished` | scheduler | 864 | 清理账本、发货单及各类集合 |
+- **子类最多的两个基类均来自冻结快照**：`PDBackend` 和 `BaseTransferChannel`，即冻结快照是整个实现的基础。
+- **本分支新增的继承仅三处**：`MooncakeChannel`（新增通道实现）、`AscendAllocRequest`（为冻结的 alloc 请求增加字段）、`MPPDWorkerMetadata`（为 dev 的 worker 上报增加字段）。其余均是将已有类的基类指向新的位置。
 
 ### 3.8 线上消息
 
@@ -1126,7 +1126,7 @@ sequenceDiagram
 
 ### 4.2 P 侧：发送
 
-**定位**：图 6 的 `AscendPDSenderMixin` 与图 8 的 `execute_send`。
+**定位**：图 7 的 `AscendPDSenderMixin` 与图 6 的 `execute_send`。
 
 ```mermaid
 sequenceDiagram
@@ -1176,7 +1176,7 @@ sequenceDiagram
 
 ### 4.3 D 侧：接收 → 观察 → 合并 → 加载
 
-**定位**：图 6 的 `AscendPDReceiverMixin`（接收）→ 图 9 的 scheduler 钩子（合并）→ 图 8 的 `execute_pd_load`（加载）。
+**定位**：图 7 的 `AscendPDReceiverMixin`（接收）→ 图 4 的 scheduler 钩子（合并）→ 图 6 的 `execute_pd_load`（加载）。
 
 ```mermaid
 sequenceDiagram
@@ -1227,7 +1227,7 @@ sequenceDiagram
 
 ### 4.4 Pull 模式
 
-**定位**：图 6 中两个 mixin 内与 pull 相关的方法。
+**定位**：图 7 中两个 mixin 内与 pull 相关的方法。
 
 ```mermaid
 sequenceDiagram
@@ -1269,7 +1269,7 @@ Pull 模式的三项保护机制，用于防止接收端异常或过慢导致发
 
 ### 4.5 Store-through：D 节点将 PD 前缀写入 L1
 
-**定位**：图 9 的 `_pd_inject_store_through`。
+**定位**：图 4 的 `_pd_inject_store_through`。
 
 ```mermaid
 sequenceDiagram
@@ -1303,7 +1303,7 @@ sequenceDiagram
 
 ### 4.6 Mooncake 握手
 
-**定位**：图 5 的 `MooncakeChannel.lazy_init_peer_connection` + 图 11。
+**定位**：图 8 的 `MooncakeChannel.lazy_init_peer_connection` + 图 11。
 
 ```mermaid
 sequenceDiagram
@@ -1330,7 +1330,7 @@ sequenceDiagram
 
 ### 4.7 暂存 chunk 在接收端的生命周期
 
-**定位**：图 6 中 `AscendPDBackend.data`，即接收缓冲字典。
+**定位**：图 7 中 `AscendPDBackend.data`，即接收缓冲字典。
 
 ```mermaid
 flowchart LR
@@ -1360,7 +1360,7 @@ flowchart LR
 
 ### 5.1 `ledger.py`：请求账本
 
-**定位**：图 7 的 `RequestLedger`。文件 `lmcache_ascend/v1/mp_pd/ledger.py`，共 192 行。
+**定位**：图 5 的 `RequestLedger`。文件 `lmcache_ascend/v1/mp_pd/ledger.py`，共 192 行。
 
 **阅读顺序**：`KVSource`（:33）→ `Segment`（:41）→ `RequestLedger.update_coverage`（:94）→ `_resolve_segments`（:112）→ `external_tokens`（:157）。
 
@@ -1410,7 +1410,7 @@ def external_tokens(self) -> int:
 
 ### 5.2 `group_geometry.py`：几何分类的确定性
 
-**定位**：图 7 的 `GFn`。文件 `lmcache_ascend/v1/mp_pd/group_geometry.py`，共 419 行。
+**定位**：图 5 的 `GFn`。文件 `lmcache_ascend/v1/mp_pd/group_geometry.py`，共 419 行。
 
 ```mermaid
 flowchart TD
@@ -1457,7 +1457,7 @@ MLA 的 flatten 实现为**字节数求和后除以首个平面的 itemsize**（
 
 ### 5.3 `backend.py` + 两个 mixin：后端组合
 
-**定位**：图 6。`backend.py` 461 行、`sender_mixin.py` 736 行、`receiver_mixin.py` 590 行。
+**定位**：图 7。`backend.py` 461 行、`sender_mixin.py` 736 行、`receiver_mixin.py` 590 行。
 
 **阅读顺序**：`backend.py:49`（类定义）→ `__init__`（:69-209）→ `initialize_allocator`（:211-288）→ `allocate`（:290-334）→ `release`（:442-461）→ sender 的 `batched_submit_put_task_push`（:462-565）→ receiver 的 `_allocate_and_put`（:176-257）和 `_mem_alloc_loop`（:516-590）。
 
@@ -1489,7 +1489,7 @@ with self._peer_alloc_backoff_lock:
 
 ### 5.4 `mooncake_channel.py`：新通道
 
-**定位**：图 5 的 `MC`。文件 679 行，其中约前 235 行为模块级的自适应辅助函数。
+**定位**：图 8 的 `MC`。文件 679 行，其中约前 235 行为模块级的自适应辅助函数。
 
 **阅读顺序**：`_load_mooncake`（:74）→ `_resolve_opcodes`（:172）→ `_resolve_notify_arg`（:201）→ `MooncakeChannel._register_buffers`（:270）→ `lazy_init_peer_connection`（:364）→ `batched_write / batched_read`（:580-616）。
 
@@ -1513,7 +1513,7 @@ _check_status(self.engine.batch_transfer_sync(*args), what)
 
 ### 5.5 `pd_engine.py`：装配、发送、加载
 
-**定位**：图 8。文件 1452 行，为本分支规模最大的两个文件之一。
+**定位**：图 6。文件 1452 行，为本分支规模最大的两个文件之一。
 
 **阅读顺序**：5 个数据类（:77-194）→ `build_pd_chunk_db`（:216）→ `L1QueryOracle`（:259）→ `PDEngine.maybe_create`（:460）→ `_build_config_shim`（:484）→ `assemble`（:532）→ `execute_send`（:703）→ `execute_pd_load`（:1162）。
 
@@ -1546,7 +1546,7 @@ blk = rec_block_ids[(end - 1) // rec_tpb]
 
 ### 5.6 连接器的 12 个钩子
 
-**定位**：图 9。文件共 1346 行。§3.7 的表格为其概览，本节重点说明其中三处。
+**定位**：图 4。文件共 1346 行。§3.2 的表格为其概览，本节重点说明其中三处。
 
 **① 合并查询**（`get_num_new_matched_tokens`，:801-862）——本分支的核心逻辑：
 
