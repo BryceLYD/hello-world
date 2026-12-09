@@ -3,7 +3,7 @@
 > **代码基线**：分支 `mp-pd-dev` @ `c735e99`。文中的行号都对应这个版本，后续提交可能使行号偏移，以函数名为准。
 > **上游依赖**：LMCache dev @ `61faa902`。vLLM 的行号来自我本地的 vLLM 检出，比节点上的版本新，仅作参考，请以函数名为准。
 > **范围**：默认的顺序代理流程。并发代理分支 `mp-pd-dev-concurrent` 的改动不在本文范围内。
-> **读法**：建议打开下面四个文件，按阶段顺序对照阅读。标注“打点”的行与主流程无关，第一遍可以跳过。
+> **读法**：建议先读 0.5 节，了解 vLLM 每一步如何调用连接器，再打开下面四个文件，按阶段顺序对照阅读。标注“打点”的行与主流程无关，第一遍可以跳过。
 
 ## 0. 阅读前的准备
 
@@ -21,6 +21,8 @@
 | 代理 | `examples/disagg_prefill/pd_proxy.py` | 代理，决定两条腿的先后顺序 |
 | 上游连接器 | `lmcache/integration/vllm/lmcache_mp_connector.py` | 上游 LMCache 的 MP 连接器，我们继承它 |
 | 上游适配器 | `lmcache/integration/vllm/vllm_multi_process_adapter.py` | 上游工人侧，负责与 lmcache server 通信 |
+| 调度器 | `vllm/v1/core/sched/scheduler.py` | vLLM 的调度器，决定每一步调度哪些请求，并在固定的位置调用连接器 |
+| 工人混入类 | `vllm/v1/worker/kv_connector_model_runner_mixin.py` | vLLM 工人侧，在 forward 前后调用连接器 |
 
 ### 0.2 进程：每段代码运行在哪里
 
@@ -76,6 +78,100 @@ sequenceDiagram
     DS->>DW: 调度第一个 decode 步
     DW-->>C: 第一个 token
 ```
+
+### 0.5 vLLM 调度循环：连接器的方法在什么时候被调用
+
+连接器自己不决定执行顺序。它的每个方法都由 vLLM 在固定的位置调用，所以要理清一个请求的流程，需要先知道 vLLM 每一步做了什么。
+
+vLLM 的引擎不停重复同一个循环，每重复一次叫一步。一步分为三个阶段：调度、forward、处理输出。调度进程和工人进程里各有一个连接器实例，下文中“连接器（调度）”和“连接器（工人）”指的就是这两个实例。
+
+```mermaid
+sequenceDiagram
+    participant Sch as 调度进程
+    participant Con as 连接器（调度）
+    participant W as 工人进程
+    participant WCon as 连接器（工人）
+
+    loop 每一步
+        Sch->>Con: get_num_new_matched_tokens
+        Sch->>Sch: 分配 KV 块
+        Sch->>Con: update_state_after_alloc
+        Sch->>Con: build_connector_meta
+        Sch->>W: 调度结果和元数据
+        W->>WCon: start_load_kv
+        W->>W: forward
+        W->>WCon: wait_for_save
+        W->>WCon: get_transfer_results
+        W->>Sch: 输出
+        Sch->>Con: update_connector_output
+    end
+```
+
+本节的行号来自本地的 vLLM 检出，比节点上的版本新，请以函数名为准。“连接器第 N 行”指本分支连接器文件里的行号。
+
+#### 阶段一：调度（调度进程的 `schedule()`，第 698 行）
+
+vLLM 的调度器不区分“prefill 阶段”和“decode 阶段”。每个请求只记录一个数：已经有多少个 token 的 KV 被算了出来。每一步，调度器都设法让等待中的每个请求的这个数继续增长。
+
+| 行号 | vLLM 做了什么 | 调用连接器的方法 |
+|---|---|---|
+| 717-718 | 新建本步的调度记录 `num_scheduled_tokens`（一个空字典），并设置本步可用的 token 预算 | 无 |
+| 1109 | 逐个检查等待队列里的请求。只对还没有任何已计算 token 的请求查询缓存 | 无 |
+| 1121-1126 | 先查 vLLM 自己的前缀缓存命中了多少 token | 无 |
+| 1137-1141 | 再问连接器：外部还能提供多少个 token | `get_num_new_matched_tokens`（连接器第 932 行） |
+| 1145-1150 | 连接器返回“暂时不知道”（None）时，跳过这个请求，下一步再问 | 无 |
+| 1216-1218 | 把前缀缓存命中数与外部提供的数量相加，记为该请求已有的 token 数 | 无 |
+| 1434-1451 | 为这个请求分配 KV 块 | 无 |
+| 1481-1485 | 把分到的块和外部提供的数量告诉连接器 | `update_state_after_alloc`（连接器第 770 行） |
+| 1513-1544 | 如果外部数据是异步加载的（连接器的第二个返回值为 True）：把请求标为“等待远端 KV”，把它已有的 token 数直接记上，本步不调度它计算 | 无 |
+| 1546-1551 | 否则，请求进入运行队列，本步参与计算 | 无 |
+| 1724 | 汇总本步的调度结果 `SchedulerOutput`，其中记录了每个被调度的请求本步要计算多少 token | 无 |
+| 1755-1757 | 把调度结果交给连接器，换回要发给工人的元数据 | `build_connector_meta`（连接器第 811 行） |
+
+#### 阶段二：forward（工人混入类第 65-107 行，每个工人进程各执行一遍）
+
+| 行号 | vLLM 做了什么 | 调用连接器的方法 |
+|---|---|---|
+| 77 | 把调度进程生成的元数据绑定到连接器上 | `bind_connector_metadata`（上游实现） |
+| 83-90 | 提交本步的加载。本步有同步加载时在 forward 之前提交，否则在 forward 之后提交 | `start_load_kv`（连接器第 509 行） |
+| 无 | 执行 forward，计算本步调度的 token | 无 |
+| 91-92 | forward 之后提交保存 | `wait_for_save`（连接器第 423 行） |
+| 94-104 | 收集本步的完成信号、加载失败的块，以及要上报给调度进程的信息 | `get_transfer_results`（上游实现，内部调用连接器第 663 行的 `get_finished`）、`get_block_ids_with_load_errors`、`build_connector_worker_meta`（连接器第 728 行） |
+
+没有 forward 的步也会把上表除 forward 外的流程走一遍（工人混入类第 25-37 行）。所以正在等待数据的请求，它的进度每一步都会被工人检查并上报。
+
+#### 阶段三：处理输出（调度进程的 `update_from_output()`）
+
+| 行号 | vLLM 做了什么 | 调用连接器的方法 |
+|---|---|---|
+| 3567 | 把工人的上报交给连接器 | `update_connector_output`（连接器第 845 行） |
+| 3570-3579 | 处理“接收完成”信号：处于“等待远端 KV”状态的请求被记为可以继续 | 无 |
+| 3580-3583 | 处理“发送完成”信号：释放对应请求的 KV 块 | 无 |
+| 3468-3518 | 之后把请求放回等待队列，并把已到货的块登记进前缀缓存（仅在前缀缓存开启时生效） | 无 |
+| 3396 或 3400 | 请求结束时调用。vLLM 把连接器识别为支持多组 KV 时走第 3400 行，上游的 `request_finished_all_groups`（上游连接器第 1826 行）再转调 `request_finished` | `request_finished`（连接器第 1001 行） |
+
+节点上的 vLLM 版本更旧，行号与上表不同。据 12 月 7 日那次引擎崩溃的堆栈，节点版本里 `update_from_output` 在第 1597 行，处理完成信号的 `_update_from_kv_xfer_finished` 在第 2238 行。
+
+#### 对连接器有影响的六条规则
+
+1. **查找只发生在请求开始计算之前。** 第 1109 行规定，只有还没有任何已计算 token 的请求才会被查询。请求开始计算之后，vLLM 不再调用 `get_num_new_matched_tokens`，连接器只能通过工人的上报了解后来的到货情况。例外是请求被重置（例如被抢占后已计算 token 数回到 0），这时 vLLM 会重新查询。
+2. **返回 None 会让请求晚一步。** 查询 L1 的结果还没回来时，连接器返回 None，vLLM 这一步跳过该请求（第 1145-1150 行），下一步重新调用。
+3. **异步加载是先记账、后等待。** 第 1513-1544 行先把外部提供的 token 记为已有，再让请求等待。工人报告“接收完成”后，请求才会在下一步被调度计算。因此 `update_state_after_alloc` 会被调用两次：第一次是为外部数据分配存放的块，第二次是为要计算的 token 分配新的块。如果外部提供的数量覆盖了整个 prompt，vLLM 会把它减 1，保证至少有一个 token 需要计算（第 3516-3517 行）；连接器第 992-993 行做了同样的处理。
+4. **一个请求的 prompt 可能分几步计算。** 每一步能计算的 token 总数有上限（第 718 行，由启动参数 `--max-num-batched-tokens` 决定）。因此调度结果里的 `num_scheduled_tokens` 只记本步的数量，而 `request_tracker` 里的 `num_scheduled_tokens` 是累计值。
+5. **每一步都会调用 `build_connector_meta`。** 没有调度任何请求的步也会调用（第 1755-1757 行）。连接器靠调度结果里有没有某个请求，来判断本步是否调度了它。
+6. **完成信号只能指向 vLLM 仍然持有的请求。** 第 3572-3579 行要求“接收完成”信号对应的请求还在请求表里，并且处于“等待远端 KV”状态或已经结束，否则引擎会退出。连接器第 858-897 行的过滤逻辑就是为此而设。
+
+#### 把一个请求的经历串起来
+
+以 P 侧一个 L1 命中的请求为例：
+
+| 步 | 调度进程 | 工人进程 |
+|---|---|---|
+| 第 k 步 | 查询连接器，结果未回，跳过该请求 | 无事可做 |
+| 第 k+1 步 | 查询返回命中数；分配 KV 块；调用 `update_state_after_alloc`；请求进入“等待远端 KV”；`build_connector_meta` 生成 L1 取回指令 | `start_load_kv` 提交 L1 取回 |
+| 第 k+2 步起 | 请求继续等待 | 每步检查取回是否完成，完成后上报“接收完成” |
+| 取回完成后的下一步 | 把请求放回等待队列；为剩余 token 分配块；再次调用 `update_state_after_alloc`；`build_connector_meta` 生成 L1 存储指令和 PD 发送指令 | forward；`wait_for_save` 提交 L1 存储并执行 PD 发送 |
+| 输出返回后 | 请求结束，调用 `request_finished` | 返回完成信号 |
 
 一条请求的处理分为八个阶段，下文逐一展开。
 
@@ -145,7 +241,7 @@ Mooncake 通道的初始化在通道文件第 270 行的 `_register_buffers`：�
 
 ### C1. vLLM 请求连接器判断缓存命中
 
-对每个新请求，vLLM 调度器在 `schedule()` 函数中调用连接器的 `get_num_new_matched_tokens`（vLLM 调度器第 1138 行，连接器第 932 行）。
+对等待队列里还没有任何已计算 token 的请求，vLLM 调度器在 `schedule()` 函数中调用连接器的 `get_num_new_matched_tokens`（vLLM 调度器第 1138 行，连接器第 932 行）。连接器返回 None 时，这一步跳过该请求，下一步重新调用；直到连接器给出确定的数，请求才会被分配 KV 块。详见 0.5 的规则 1、2。
 
 | 行号 | 做了什么 |
 |---|---|
@@ -184,11 +280,11 @@ vLLM 根据上一步的数字分配 KV 块，然后调用连接器的 `update_st
 | 777 | 调用上游的 `update_state_after_alloc`（上游连接器第 1600 行）。上游在此记录分配到的块，并安排 L1 取回 |
 | 782 | 再次确保发货单存在。这一步与第 938 行重复，是保险措施 |
 
-如果请求有 L1 命中，vLLM 会把它置为“等待远端 KV”的状态（vLLM 调度器第 1522 行），直到取回完成才调度它计算。
+如果请求有 L1 命中，vLLM 会把它置为“等待远端 KV”的状态（vLLM 调度器第 1522 行），直到取回完成才调度它计算。请求被调度计算时，vLLM 会第二次调用 `update_state_after_alloc`，为要计算的 token 分配新的块。详见 0.5 的规则 3。
 
 ### C3. 每一步构造发给工人的指令
 
-vLLM 每执行一步，都会调用连接器的 `build_connector_meta`（连接器第 811 行），把这一步的指令交给工人进程。
+vLLM 每执行一步，都会调用连接器的 `build_connector_meta`（vLLM 调度器第 1755-1757 行，连接器第 811 行），把这一步的指令交给工人进程。没有调度任何请求的步也会调用。
 
 | 行号 | 做了什么 |
 |---|---|
@@ -261,7 +357,7 @@ vLLM 工人在每一步开始时调用连接器的 `start_load_kv`（vLLM 工人
 
 ### D6. P 侧请求结束
 
-P 的请求输出一个 token 后结束。vLLM 调用连接器的 `request_finished`（vLLM 调度器第 3396 行，连接器第 1001 行）。
+P 的请求输出一个 token 后结束。vLLM 调用连接器的 `request_finished`（vLLM 调度器第 3396 行或第 3400 行，连接器第 1001 行，见 0.5 的阶段三）。
 
 | 行号 | 做了什么 |
 |---|---|
@@ -405,7 +501,7 @@ vLLM 工人调用 `start_load_kv`（连接器第 509 行）。
 | 667-680 | 打点：记录 L1 取回的耗时 |
 | 681-683 | 把 PD 装载已完成的请求并入报告 |
 
-vLLM 收到报告后，把这个请求从“等待远端 KV”的状态中释放。
+vLLM 收到报告后，把这个请求从“等待远端 KV”的状态中释放。具体过程是：调度进程在 `update_from_output` 里处理完成信号（vLLM 调度器第 3570-3579 行），之后把请求放回等待队列（第 3468-3518 行），下一步再调度它计算。
 
 ### G3. 存储
 
@@ -503,6 +599,13 @@ vLLM 调度这个请求，工人执行第一个 decode 步，输出第一个 tok
 | 上游适配器 | `submit_store_request` | 1811 | 工人 |
 | 上游适配器 | `submit_retrieve_request` | 1884 | 工人 |
 | 上游适配器 | `get_finished` | 2060 | 工人 |
+| 上游连接器 | `request_finished_all_groups` | 1826 | 调度 |
+| 调度器 | `schedule` | 698 | 调度 |
+| 调度器 | `_update_from_kv_xfer_finished` | 3557 | 调度 |
+| 调度器 | `_update_waiting_for_remote_kv` | 3468 | 调度 |
+| 调度器 | `_connector_finished` | 3350 | 调度 |
+| 工人混入类 | `kv_connector_no_forward` | 25 | 工人 |
+| 工人混入类 | `_get_kv_connector_output` | 67 | 工人 |
 
 ## 附 3：流程中出现的配置项
 
