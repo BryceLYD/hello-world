@@ -7,19 +7,24 @@
 #           pd_aggregate.py 要和本脚本放在同一个目录。
 #
 # 用法：
-#   bash pd_test.sh                  用 mp-pd-dev 分支跑一次完整流程
-#   bash pd_test.sh batch            连续测试多个分支，每个分支跑多次，最后汇总平均结果
-#   bash pd_test.sh <步骤名>          只跑某一步，步骤名见下面 [n/6] 的标题：
-#                                    preflight / update / launch / proxy / test / collect
+#   功能验证：每个分支跑 1 次，每次压测 120 秒，共约 45 分钟
+#     BATCH_REPEATS=1 BENCH_TIME=120 bash pd_test.sh batch
+#   正式测试：每个分支跑 3 次，每次压测 1200 秒，共约 5 小时
+#     bash pd_test.sh batch
+#   只跑一次完整流程，约 33 分钟
+#     bash pd_test.sh
+#   只跑某一步，步骤名见下面 [n/6] 的标题
+#     bash pd_test.sh preflight|update|launch|proxy|test|collect
 #
-#   跑单次时，在命令前面加变量可以改分支和配置：
-#     BRANCH=mp-pd-dev-concurrent    bash pd_test.sh   并发代理分支
-#     BRANCH=mp-pd-pd-apc-baseline   bash pd_test.sh   PD+APC 基线分支，D 侧自动开启 APC
-#     STORE_THROUGH=true             bash pd_test.sh   D 侧到货即存，单次运行默认 false
-#     APC_D=1                        bash pd_test.sh   D 侧开启 vLLM 自带的前缀缓存（APC）
+#   在命令前面加变量，可以改这一次运行的分支和配置：
+#     BRANCH=mp-pd-dev-concurrent   bash pd_test.sh   并发代理分支
+#     BRANCH=mp-pd-pd-apc-baseline  bash pd_test.sh   PD+APC 基线分支
+#     STORE_THROUGH=false           bash pd_test.sh   关闭 D 侧到货即存（默认开启）
+#     BENCH_TIME=120                bash pd_test.sh   压测 120 秒
 #
-# 一次完整流程约 35 分钟。batch 的总时间 = 每轮的分支数 × 轮数 × 35 分钟。
-# 建议放在后台运行：
+#   固定不变的一条：APC（vLLM 自带的前缀缓存）在 P、D 两侧一律关闭。
+#
+# 连续测试时间长，建议放在后台运行：
 #   nohup bash pd_test.sh batch > pd_batch.log 2>&1 &
 #   tail -f pd_batch.log
 # ============================================================================
@@ -50,32 +55,18 @@ GIT_NO_PROXY="localhost,127.0.0.1,::1,.local,.localhost"
 # ----------------------------------------------------------------------------
 # 单次运行的配置
 # ----------------------------------------------------------------------------
-BRANCH="${BRANCH:-mp-pd-dev}"          # 测试的分支，两个节点都更新到 origin/ 上的这个分支
-STORE_THROUGH="${STORE_THROUGH:-false}"  # D 侧到货即存。PD+APC 基线分支固定关闭，这一项对它无效
-APC_P="${APC_P:-0}"          # P 侧是否开启 vLLM 自带的前缀缓存（APC）：1 开，0 关
-APC_D="${APC_D:-}"           # D 侧的 APC。留空时按分支取默认值
-CONCURRENT="${CONCURRENT:-}"  # 代理是否同时发出 prefill 和 decode 请求：1 或 0。留空时按分支取默认值
+BRANCH="${BRANCH:-mp-pd-dev}"           # 测试的分支，两个节点都更新到 origin/ 上的这个分支
+STORE_THROUGH="${STORE_THROUGH:-true}"  # D 侧到货即存。PD+APC 基线分支在代码里固定关闭，这一项对它无效
+CONCURRENT="${CONCURRENT:-}"            # 代理是否同时发出 prefill 和 decode 请求：1 或 0。留空时按分支取默认值
 SMOKE_TEST="${SMOKE_TEST:-1}"           # 压测前是否先发一条短请求检查链路
-BENCH_TIMEOUT="${BENCH_TIMEOUT:-2700}"  # 压测最多运行多少秒，超过就强制停止（正常约 1260 秒）
-BENCH_ARGS="--num-users 10 --num-rounds 8 --qps 0.3 --shared-system-prompt 3000 --user-history-prompt 3500 --answer-len 128 --model Qwen3-32B --time 1200 --base-url http://127.0.0.1:9100/v1"
+BENCH_TIME="${BENCH_TIME:-1200}"        # 压测持续多少秒。功能验证时可以设为 120
+BENCH_TIMEOUT="${BENCH_TIMEOUT:-$(( BENCH_TIME + 600 ))}"   # 压测最多运行多少秒，超过就强制停止
+BENCH_ARGS="--num-users 10 --num-rounds 8 --qps 0.3 --shared-system-prompt 3000 --user-history-prompt 3500 --answer-len 128 --model Qwen3-32B --time $BENCH_TIME --base-url http://127.0.0.1:9100/v1"
 
-# 各分支的默认配置
-#   mp-pd-pd-apc-baseline：方案要求 D 侧开启 APC
-#   mp-pd-dev-concurrent： 要测试的功能是代理同时发出两个请求
-case "$BRANCH" in
-    mp-pd-pd-apc-baseline)
-        APC_D="${APC_D:-1}"
-        CONCURRENT="${CONCURRENT:-0}"
-        ;;
-    mp-pd-dev-concurrent)
-        APC_D="${APC_D:-0}"
-        CONCURRENT="${CONCURRENT:-1}"
-        ;;
-    *)
-        APC_D="${APC_D:-0}"
-        CONCURRENT="${CONCURRENT:-0}"
-        ;;
-esac
+# 并发代理分支要测试的功能就是“代理同时发出两个请求”，所以这个分支默认开启并发
+if [ -z "$CONCURRENT" ]; then
+    if [ "$BRANCH" = mp-pd-dev-concurrent ]; then CONCURRENT=1; else CONCURRENT=0; fi
+fi
 
 # 代理
 PROXY_PY="/mnt/nvme1n1/pd-proxy-venv/bin/python"
@@ -83,14 +74,14 @@ PROXY_PORT=9100
 
 # ----------------------------------------------------------------------------
 # batch（连续测试）的安排
-#   BATCH_RUNS 的每一行是一组运行：先是分支名，后面跟要额外设置的变量，都可以不写。
-#   运行顺序是轮流的：每行各跑一次算一轮，一共跑 BATCH_REPEATS 轮。
-#   轮流运行可以让三个分支的测试时间交错开，减少节点负载随时间变化带来的偏差。
+#   BATCH_RUNS 的每一行是一组运行：先是分支名，后面可以跟要额外设置的变量，都可以不写。
+#   运行顺序是轮流的：每一轮把各组各跑一次，一共跑 BATCH_REPEATS 轮。
+#   轮流运行可以让各组运行的测试时间交错开，减少节点负载随时间变化带来的偏差。
 # ----------------------------------------------------------------------------
-BATCH_REPEATS="${BATCH_REPEATS:-3}"    # 每个分支跑几次
+BATCH_REPEATS="${BATCH_REPEATS:-3}"    # 每一组运行几次
 BATCH_RUNS=(
-    "mp-pd-dev STORE_THROUGH=true"
-    "mp-pd-dev-concurrent STORE_THROUGH=true"
+    "mp-pd-dev"
+    "mp-pd-dev-concurrent"
     "mp-pd-pd-apc-baseline"
 )
 
@@ -99,6 +90,7 @@ BATCH_RUNS=(
 # ----------------------------------------------------------------------------
 RUN_ID=$(date +%Y%m%d_%H%M%S)
 PROXY_MODE=""
+PROXY_RUN_AT=""
 HEALTH_FILE=""
 
 log()  { echo "[$(date '+%H:%M:%S')] $*"; }
@@ -136,12 +128,6 @@ node_git() {
         to_d "docker exec -e 'http_proxy=$GIT_HTTP_PROXY' -e 'https_proxy=$GIT_HTTPS_PROXY' -e 'no_proxy=$GIT_NO_PROXY' -e GIT_TERMINAL_PROMPT=0 $C bash -c '$2'"
     fi
 }
-
-# 把一份 auto.sh 里的 APC 开关设成指定状态
-APC_ON_RE='(^|[[:space:]])--enable-prefix-caching([[:space:]]|$)'
-APC_OFF_RE='(^|[[:space:]])--no-enable-prefix-caching([[:space:]]|$)'
-APC_SED_ON='s/(^|[[:space:]])--no-enable-prefix-caching([[:space:]]|$)/\1--enable-prefix-caching\2/'
-APC_SED_OFF='s/(^|[[:space:]])--enable-prefix-caching([[:space:]]|$)/\1--no-enable-prefix-caching\2/'
 
 # 确认节点上的代码确实是要测试的分支
 check_markers() {
@@ -255,33 +241,22 @@ stage_launch() {
     to_d "mkdir -p $WORK_DIR/old/$RUN_ID && mv $WORK_DIR/d.trace $WORK_DIR/old/$RUN_ID/ 2>/dev/null; true"
 
     # D 侧到货即存开关写进 D 节点的 auto.sh
-    to_d "sed -i -E 's/(pd_store_through[^:]*:)(true|false)/\\1$STORE_THROUGH/' $AUTO_SH && grep -q 'pd_store_through[^:]*:$STORE_THROUGH' $AUTO_SH" \
-        || die "没能把 pd_store_through=$STORE_THROUGH 写进 D 节点的 $AUTO_SH"
     if [ "$BRANCH" = mp-pd-pd-apc-baseline ]; then
-        log "PD+APC 基线分支固定关闭 D 侧的 L1 闭环，到货即存开关对它不起作用"
+        log "PD+APC 基线分支在代码里固定关闭 D 侧的 L1 闭环，到货即存开关对它不起作用"
     else
-        log "D 侧到货即存（pd_store_through）= $STORE_THROUGH"
+        log "D 侧到货即存（pd_store_through）= $STORE_EFFECTIVE"
     fi
+    to_d "sed -i -E 's/(pd_store_through[^:]*:)(true|false)/\\1$STORE_EFFECTIVE/' $AUTO_SH && grep -q 'pd_store_through[^:]*:$STORE_EFFECTIVE' $AUTO_SH" \
+        || die "没能把 pd_store_through=$STORE_EFFECTIVE 写进 D 节点的 $AUTO_SH"
 
-    # APC 开关写进两个节点的 auto.sh。匹配时要求开关前面是行首或空格，
+    # APC 一律关闭。匹配时要求开关前面是行首或空格，
     # 这样不会把 --no-enable-prefix-caching 里的 --enable-prefix-caching 误当成开启状态
-    if [ "$APC_D" = 1 ]; then
-        to_d "sed -i -E '$APC_SED_ON' $AUTO_SH && grep -Eq '$APC_ON_RE' $AUTO_SH && ! grep -Eq '$APC_OFF_RE' $AUTO_SH" \
-            || die "没能在 D 节点的 $AUTO_SH 里开启 APC"
-    else
-        to_d "sed -i -E '$APC_SED_OFF' $AUTO_SH && grep -Eq '$APC_OFF_RE' $AUTO_SH && ! grep -Eq '$APC_ON_RE' $AUTO_SH" \
-            || die "没能在 D 节点的 $AUTO_SH 里关闭 APC"
-    fi
-    if [ "$APC_P" = 1 ]; then
-        sed -i -E "$APC_SED_ON" "$AUTO_SH"
-        { grep -Eq "$APC_ON_RE" "$AUTO_SH" && ! grep -Eq "$APC_OFF_RE" "$AUTO_SH"; } \
-            || die "没能在本机的 $AUTO_SH 里开启 APC"
-    else
-        sed -i -E "$APC_SED_OFF" "$AUTO_SH"
-        { grep -Eq "$APC_OFF_RE" "$AUTO_SH" && ! grep -Eq "$APC_ON_RE" "$AUTO_SH"; } \
-            || die "没能在本机的 $AUTO_SH 里关闭 APC"
-    fi
-    log "APC：P 侧 $([ "$APC_P" = 1 ] && echo 开启 || echo 关闭)，D 侧 $([ "$APC_D" = 1 ] && echo 开启 || echo 关闭)"
+    to_d "sed -i -E '$APC_SED_OFF' $AUTO_SH && grep -Eq '$APC_OFF_RE' $AUTO_SH && ! grep -Eq '$APC_ON_RE' $AUTO_SH" \
+        || die "没能在 D 节点的 $AUTO_SH 里关闭 APC"
+    sed -i -E "$APC_SED_OFF" "$AUTO_SH"
+    { grep -Eq "$APC_OFF_RE" "$AUTO_SH" && ! grep -Eq "$APC_ON_RE" "$AUTO_SH"; } \
+        || die "没能在本机的 $AUTO_SH 里关闭 APC"
+    log "APC：P 侧和 D 侧都关闭"
 
     # D 节点的 auto.sh 在最后一步会自动 SSH 到本机，执行 P 节点的 auto.sh
     log "先启动 D 节点，再由 D 节点带起 P 节点，大约需要 10 分钟"
@@ -366,7 +341,7 @@ smoke_test() {
 }
 
 stage_test() {
-    step "[5/6] 运行压测，大约需要 21 分钟"
+    step "[5/6] 运行压测，大约需要 $(( BENCH_TIME / 60 + 1 )) 分钟"
     local started bench_pid
     log "python multi-round-qa.py $BENCH_ARGS"
     started=$(date +%s)
@@ -442,12 +417,10 @@ stage_collect() {
         "$WORK_DIR/multi_round_qa.log" 2>/dev/null)
     hc "压测工具报错的请求" "$errors"
 
-    # 供参考的两项，不属于异常
+    # 供参考的一项：APC 关闭时，D 侧日志里的 APC 命中率应该接近 0
     v=$(to_d "grep -o 'Prefix cache hit rate: [0-9.]*%' $WORK_DIR/vllm_server.log | awk '{s+=\$5; n++} END {print (n>0)? s/n : 0}'" 2>/dev/null)
-    APC_HIT="${v:-0}"
-    v=$(count_t "kind=l1_store_submit" "$WORK_DIR/d.trace")
-    L1_STORE_D="${v:-0}"
-    echo "供参考：D 侧 vLLM 日志里 APC 命中率的平均值为 $(printf '%.1f' "$APC_HIT")%；D 侧写入 L1 的打点记录共 $L1_STORE_D 条"
+    v=${v:-0}
+    echo "供参考：D 侧 vLLM 日志里 APC 命中率的平均值为 $(printf '%.1f' "$v")%，APC 关闭时应接近 0"
 
     # 6. 记录本轮的代码版本和配置
     p_ad=$(p_exec "git -C $ASCEND_REPO rev-parse --short HEAD")
@@ -461,9 +434,9 @@ stage_collect() {
         echo "LMCache 提交: P 节点 $p_lm，D 节点 $d_lm"
         echo "代理: $PROXY_MODE"
         echo "代理运行位置: ${PROXY_RUN_AT:-未记录}"
-        echo "D 侧 APC: $([ "$APC_D" = 1 ] && echo 开启 || echo 关闭)"
-        echo "P 侧 APC: $([ "$APC_P" = 1 ] && echo 开启 || echo 关闭)"
-        echo "D 侧到货即存: $STORE_THROUGH"
+        echo "APC: P 侧和 D 侧都关闭"
+        echo "D 侧到货即存: $STORE_EFFECTIVE"
+        echo "压测时长（秒）: $BENCH_TIME"
         echo "测试命令: python multi-round-qa.py $BENCH_ARGS"
         echo "D 节点: $D_HOST    P 节点: $P_HOST"
     } > "$out/extra/run_info.txt"
@@ -486,7 +459,8 @@ stage_batch() {
     mkdir -p "$batch_dir"
     manifest="$batch_dir/manifest.tsv"
     : > "$manifest"
-    log "连续测试开始：${#BATCH_RUNS[@]} 组运行，每组 $BATCH_REPEATS 次，共 $total 次，预计约 $(( total * 35 )) 分钟"
+    # 每次运行的时间 ≈ 拉起服务和收集结果共 13 分钟 + 压测时长
+    log "连续测试开始：${#BATCH_RUNS[@]} 组运行，每组 $BATCH_REPEATS 次，共 $total 次，每次压测 $BENCH_TIME 秒，预计约 $(( total * (13 + BENCH_TIME / 60) )) 分钟"
     log "运行顺序是轮流的：每一轮把各组各跑一次。汇总结果将写入 $batch_dir"
 
     n=0
@@ -523,19 +497,31 @@ case "$STORE_THROUGH" in
     true|false) ;;
     *) die "STORE_THROUGH 只能是 true 或 false，现在是：$STORE_THROUGH" ;;
 esac
-case "$APC_P$APC_D" in
-    00|01|10|11) ;;
-    *) die "APC_P 和 APC_D 只能是 0 或 1，现在是：$APC_P 和 $APC_D" ;;
-esac
 case "$CONCURRENT" in
     0|1) ;;
     *) die "CONCURRENT 只能是 0 或 1，现在是：$CONCURRENT" ;;
 esac
-LABEL="${BRANCH}_apcD-${APC_D}_apcP-${APC_P}_store-through-${STORE_THROUGH}"
+case "$BENCH_TIME" in
+    ''|*[!0-9]*) die "BENCH_TIME 应该是秒数，现在是：$BENCH_TIME" ;;
+esac
+
+# 基线分支在代码里固定关闭 D 侧的 L1 闭环，所以对它按 false 处理
+if [ "$BRANCH" = mp-pd-pd-apc-baseline ]; then
+    STORE_EFFECTIVE=false
+else
+    STORE_EFFECTIVE=$STORE_THROUGH
+fi
+
+# 把 auto.sh 里的 APC 开关改成“关闭”的替换规则
+APC_ON_RE='(^|[[:space:]])--enable-prefix-caching([[:space:]]|$)'
+APC_OFF_RE='(^|[[:space:]])--no-enable-prefix-caching([[:space:]]|$)'
+APC_SED_OFF='s/(^|[[:space:]])--enable-prefix-caching([[:space:]]|$)/\1--no-enable-prefix-caching\2/'
+
+LABEL="${BRANCH}_store-through-${STORE_EFFECTIVE}"
 [ "$CONCURRENT" = 1 ] && LABEL="${LABEL}_concurrent"
 
 cmd="${1:-all}"
-log "运行编号 $RUN_ID，分支 $BRANCH，D 侧到货即存 = $STORE_THROUGH，D 侧 APC = $APC_D，P 侧 APC = $APC_P，代理并发 = $CONCURRENT，执行：$cmd"
+log "运行编号 $RUN_ID，分支 $BRANCH，D 侧到货即存 = $STORE_EFFECTIVE，APC 关闭，代理并发 = $CONCURRENT，压测 $BENCH_TIME 秒，执行：$cmd"
 case "$cmd" in
     preflight) stage_preflight ;;
     update)    stage_preflight; stage_update ;;

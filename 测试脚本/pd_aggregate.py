@@ -189,15 +189,15 @@ def main(argv):
             rows.append([
                 b,
                 first.get("代理", "—"),
-                first.get("D 侧 APC", "—"),
                 first.get("D 侧到货即存", "—"),
+                first.get("压测时长（秒）", "—"),
                 len(ok_runs),
                 len(bad[b]),
                 same,
             ])
         else:
             rows.append([b, "—", "—", "—", 0, len(bad[b]), "—"])
-    out += table(["分支", "代理", "D 侧 APC", "D 侧到货即存", "成功次数", "失败次数", "代码提交"],
+    out += table(["分支", "代理", "D 侧到货即存", "压测时长，秒", "成功次数", "失败次数", "代码提交"],
                  rows)
     out.append("")
 
@@ -302,7 +302,8 @@ def main(argv):
     # 读数时要注意的地方
     out.append("## 读数时要注意的地方")
     out.append("")
-    out.append("- 各分支的配置不完全相同，差别见第一张表。PD+APC 基线分支在 D 侧开启了 APC，另外两个分支默认关闭。")
+    out.append("- 三个分支都在关闭 APC 的条件下运行。PD+APC 基线分支在代码里固定关闭了 D 侧的 L1 闭环，"
+               "所以它的 D 侧只使用 PD 传来的数据。")
     out.append("- 代理的两项计时在并发代理分支里含义不同：`decode_first_ms` 从代理发出请求时开始计时，"
                "已经包含 P 侧的计算时间；`prefill_leg_ms` 只出现在 `done` 记录里。"
                "对比不同分支时不要看代理的这两项。")
