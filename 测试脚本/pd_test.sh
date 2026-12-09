@@ -152,12 +152,13 @@ wait_healthy() {
         ok=1
         p_exec "curl -sf -o /dev/null http://127.0.0.1:8019/health" 2>/dev/null || ok=0
         p_exec "cat < /dev/null > /dev/tcp/127.0.0.1/8889" 2>/dev/null || ok=0
-        node_exec D "curl -sf -o /dev/null http://127.0.0.1/8019/health" 2>/dev/null || ok=0
+        node_exec D "curl -sf -o /dev/null http://127.0.0.1:8019/health" 2>/dev/null || ok=0
         node_exec D "cat < /dev/null > /dev/tcp/127.0.0.1/8889" 2>/dev/null || ok=0
         if [ "$ok" = 1 ]; then
             log "两个节点的 vLLM 和 LMCache server 都已就绪"
             return 0
         fi
+        [ $(( i % 6 )) -eq 0 ] && log "还在等待两个节点的服务就绪（已等 $(( i * 5 )) 秒）"
         sleep 5
     done
     die "等待 150 秒后服务仍未全部就绪，请查看两个节点的 $WORK_DIR/vllm_server.log"
