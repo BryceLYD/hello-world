@@ -155,13 +155,37 @@ stage_launch() {
     wait_healthy
 }
 
+# 代理的端口在宿主机和容器里都连不上，才算空出来
+port_free() {
+    ! (cat < /dev/null > "/dev/tcp/127.0.0.1/$PROXY_PORT") 2>/dev/null \
+        && ! p_exec "cat < /dev/null > /dev/tcp/127.0.0.1/$PROXY_PORT" 2>/dev/null
+}
+
+# 停掉正在运行的代理（宿主机和容器里都查），并等它释放端口
+kill_proxy() {
+    local i
+    pkill -f "pd_proxy.py" 2>/dev/null
+    docker exec "$C" pkill -f "pd_proxy.py" 2>/dev/null
+    for i in $(seq 1 15); do
+        port_free && return 0
+        sleep 1
+    done
+    echo "下面这些进程还占用着端口 $PROXY_PORT："
+    ss -lptn 2>/dev/null | grep ":$PROXY_PORT "
+    docker exec "$C" ss -lptn 2>/dev/null | grep ":$PROXY_PORT "
+    die "旧代理没有被停掉。请手动结束它，再运行 bash pd_test.sh proxy"
+}
+
 stage_proxy() {
-    step "[4/6] 启动代理（端口 $PROXY_PORT）"
+    step "[4/6] 重启代理（端口 $PROXY_PORT）"
     local i args cmd clean
-    # 先停掉上一轮的代理
-    pkill -f "disagg_prefill/pd_proxy.py" 2>/dev/null
-    docker exec "$C" pkill -f "disagg_prefill/pd_proxy.py" 2>/dev/null
-    sleep 2
+    # 代理必须重新启动：时延记录写进哪个文件，是启动时由 --trace-file 决定的，
+    # 已经在运行的代理不会开始记录
+    kill_proxy
+
+    # 上一轮的 proxy.trace 先挪走。新文件里出现启动记录，才能说明新代理确实在记录
+    mkdir -p "$WORK_DIR/old/$RUN_ID"
+    mv "$WORK_DIR/proxy.trace" "$WORK_DIR/old/$RUN_ID/" 2>/dev/null
 
     args="--host 0.0.0.0 --port $PROXY_PORT --prefiller-host $P_HOST --prefiller-port 8019 --decoder-host $D_HOST --decoder-port 8019 --trace-file $WORK_DIR/proxy.trace"
     cmd="$PROXY_PY $PROXY_SCRIPT $args"
@@ -184,7 +208,15 @@ stage_proxy() {
     done
     p_exec "cat < /dev/null > /dev/tcp/127.0.0.1/$PROXY_PORT" 2>/dev/null \
         || die "代理没有在端口 $PROXY_PORT 上监听，请查看 $WORK_DIR/proxy.log"
-    log "代理已就绪"
+
+    # 新代理启动时会在 proxy.trace 里写一条启动记录，写不出来就是没有在记录时延
+    for i in $(seq 1 10); do
+        grep -q "kind=start" "$WORK_DIR/proxy.trace" 2>/dev/null && break
+        sleep 1
+    done
+    grep -q "kind=start" "$WORK_DIR/proxy.trace" 2>/dev/null \
+        || die "新代理没有把时延记录写入 $WORK_DIR/proxy.trace，请查看 $WORK_DIR/proxy.log"
+    log "代理已重启，时延记录写入 $WORK_DIR/proxy.trace"
 
     if [ "$SMOKE_TEST" = 1 ]; then
         smoke_test
