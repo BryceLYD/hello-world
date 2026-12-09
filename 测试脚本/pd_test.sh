@@ -61,7 +61,9 @@ CONCURRENT="${CONCURRENT:-}"            # 代理是否同时发出 prefill 和 d
 SMOKE_TEST="${SMOKE_TEST:-1}"           # 压测前是否先发一条短请求检查链路
 BENCH_TIME="${BENCH_TIME:-1200}"        # 压测持续多少秒。功能验证时可以设为 120
 BENCH_TIMEOUT="${BENCH_TIMEOUT:-$(( BENCH_TIME + 600 ))}"   # 压测最多运行多少秒，超过就强制停止
-BENCH_ARGS="--num-users 10 --num-rounds 8 --qps 0.3 --shared-system-prompt 3000 --user-history-prompt 3500 --answer-len 128 --model Qwen3-32B --time $BENCH_TIME --base-url http://127.0.0.1:9100/v1"
+BENCH_SHARED="${BENCH_SHARED:-3000}"    # 共享系统提示词的长度（token）
+BENCH_HISTORY="${BENCH_HISTORY:-3500}"  # 每个用户自己的历史提示词长度（token）
+BENCH_ARGS="--num-users 10 --num-rounds 8 --qps 0.3 --shared-system-prompt $BENCH_SHARED --user-history-prompt $BENCH_HISTORY --answer-len 128 --model Qwen3-32B --time $BENCH_TIME --base-url http://127.0.0.1:9100/v1"
 
 # 并发代理分支要测试的功能就是“代理同时发出两个请求”，所以这个分支默认开启并发
 if [ -z "$CONCURRENT" ]; then
@@ -438,6 +440,7 @@ stage_collect() {
         echo "APC: P 侧和 D 侧都关闭"
         echo "D 侧到货即存: $STORE_EFFECTIVE"
         echo "压测时长（秒）: $BENCH_TIME"
+        echo "前缀长度: 共享 $BENCH_SHARED + 用户历史 $BENCH_HISTORY"
         echo "测试命令: python multi-round-qa.py $BENCH_ARGS"
         echo "D 节点: $D_HOST    P 节点: $P_HOST"
     } > "$out/extra/run_info.txt"
@@ -523,7 +526,7 @@ APC_ON_RE='(^|[[:space:]])--enable-prefix-caching([[:space:]]|$)'
 APC_OFF_RE='(^|[[:space:]])--no-enable-prefix-caching([[:space:]]|$)'
 APC_SED_OFF='s/(^|[[:space:]])--enable-prefix-caching([[:space:]]|$)/\1--no-enable-prefix-caching\2/'
 
-LABEL="${BRANCH}_store-through-${STORE_EFFECTIVE}"
+LABEL="${BRANCH}_store-through-${STORE_EFFECTIVE}_p${BENCH_SHARED}+${BENCH_HISTORY}"
 [ "$CONCURRENT" = 1 ] && LABEL="${LABEL}_concurrent"
 
 cmd="${1:-all}"
