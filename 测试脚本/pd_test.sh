@@ -82,9 +82,8 @@ PROXY_PORT=9100
 # ----------------------------------------------------------------------------
 BATCH_REPEATS="${BATCH_REPEATS:-3}"    # 每一组运行几次
 BATCH_RUNS=(
-    "mp-pd-dev"
-    "mp-pd-dev-concurrent"
-    "mp-pd-pd-apc-baseline"
+    "mp-pd-dev BENCH_SHARED=3000 BENCH_HISTORY=3500"
+    "mp-pd-dev BENCH_SHARED=3000 BENCH_HISTORY=9000"
 )
 
 # ----------------------------------------------------------------------------
@@ -448,6 +447,7 @@ stage_collect() {
     step "本次运行完成"
     log "结果文件夹：$out"
     echo "$out" > "$WORK_DIR/last_result_dir"
+    echo "$LABEL" > "$WORK_DIR/last_result_label"
     ls -l "$out" | grep -v "^total"
     echo
     cat "$out/pd_trace_summary.txt"
@@ -478,7 +478,10 @@ stage_batch() {
             # 每次运行都是一个完整的流程：更新代码、拉起服务、代理、压测、收集
             if env $extra BRANCH="$branch" bash "$0" all; then
                 dir=$(cat "$WORK_DIR/last_result_dir" 2>/dev/null)
-                printf '%s\tok\t%s\n' "$branch" "$dir" >> "$manifest"
+                # 用运行标签（含分支、长度等配置）作为汇总时的分组名，
+                # 这样同一分支的不同长度不会被平均到一起
+                group=$(cat "$WORK_DIR/last_result_label" 2>/dev/null)
+                printf '%s\tok\t%s\n' "${group:-$branch}" "$dir" >> "$manifest"
             else
                 printf '%s\tfailed\t\n' "$branch" >> "$manifest"
                 log "第 $n 次运行失败，继续下一次"
