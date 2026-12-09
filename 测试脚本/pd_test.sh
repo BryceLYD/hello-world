@@ -484,8 +484,13 @@ stage_batch() {
     done
 
     step "汇总 $total 次运行的结果"
-    cp "$(dirname "$0")/pd_aggregate.py" "$WORK_DIR/pd_aggregate.py" \
-        || die "找不到 pd_aggregate.py，它要和 pd_test.sh 放在同一个目录"
+    local agg_src agg_dst
+    agg_src="$(dirname "$0")/pd_aggregate.py"
+    agg_dst="$WORK_DIR/pd_aggregate.py"
+    # 内容相同（包括脚本本来就放在这个目录里的情况）就不复制
+    cmp -s "$agg_src" "$agg_dst" 2>/dev/null \
+        || cp "$agg_src" "$agg_dst" \
+        || die "没能把 pd_aggregate.py 复制到 $WORK_DIR，它要和 pd_test.sh 放在同一个目录"
     p_exec "python3 $WORK_DIR/pd_aggregate.py $manifest $batch_dir" \
         || die "汇总失败，各次运行的结果仍然保存在 $WORK_DIR/results 里"
     log "汇总报告：$batch_dir/汇总.md，明细数据：$batch_dir/汇总.csv"
