@@ -299,17 +299,24 @@ def main(argv):
                   "第 2 轮起的平均 TTFT，秒", "异常合计"], rows)
     out.append("")
 
-    # 读数时要注意的地方
+    # 读数时要注意的地方（只列与本次运行有关的）
     out.append("## 读数时要注意的地方")
     out.append("")
-    out.append("- 三个分支都在关闭 APC 的条件下运行。PD+APC 基线分支在代码里固定关闭了 D 侧的 L1 闭环，"
-               "所以它的 D 侧只使用 PD 传来的数据。")
-    out.append("- 代理的两项计时在并发代理分支里含义不同：`decode_first_ms` 从代理发出请求时开始计时，"
-               "已经包含 P 侧的计算时间；`prefill_leg_ms` 只出现在 `done` 记录里。"
-               "对比不同分支时不要看代理的这两项。")
-    out.append("- 并发代理分支的 `kv_load_wait_ms` 会明显变大，因为它包含了等待 P 侧计算和传输的时间，"
-               "这段时间与 P 侧的工作是重叠的，数值变大不代表变慢。")
-    out.append("- 压测工具的 TTFT、`done` 记录的 `total_ms`、P 侧调度进程的各项耗时，三种分支可以直接比较。")
+    concurrent = any("concurrent" in r["name"] for b in order for r in good[b])
+    baseline = any("pd-apc-baseline" in b for b in order)
+    out.append("- 各组运行都在关闭 APC 的条件下运行。" + (
+        "PD+APC 基线分支在代码里固定关闭了 D 侧的 L1 闭环，所以它的 D 侧只使用 PD 传来的数据。"
+        if baseline else ""))
+    if concurrent:
+        out.append("- 代理的两项计时在并发代理的各组里含义不同：`decode_first_ms` 从代理发出请求时开始计时，"
+                   "已经包含 P 侧的计算时间；`prefill_leg_ms` 只出现在 `done` 记录里。"
+                   "对比不同组时不要看代理的这两项。")
+        out.append("- 并发代理的各组 `kv_load_wait_ms` 会明显变大，因为它包含了等待 P 侧计算和传输的时间，"
+                   "这段时间与 P 侧的工作是重叠的，数值变大不代表变慢。")
+    else:
+        out.append("- 压测工具的 TTFT、`done` 记录的 `total_ms` 和两侧引擎内部的各项耗时，各组之间可以直接比较。")
+    out.append("- `done` 记录的 `total_ms` 是整个请求的耗时，包含生成回答的时间。各组回答的长度不同时，"
+               "不要直接比较这一项。")
     out.append("- `pd_trace_summary.txt` 里各行的数值是所有请求的平均，其中包含每个用户第 1 轮的冷启动请求。"
                "打点没有按轮次拆分，按轮次拆分的只有压测工具的 TTFT。")
     out.append("")
