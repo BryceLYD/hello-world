@@ -561,7 +561,12 @@ LABEL="${BRANCH}_store-through-${STORE_EFFECTIVE}_p${BENCH_SHARED}+${BENCH_HISTO
 [ "$CONCURRENT" = 1 ] && LABEL="${LABEL}_concurrent"
 
 cmd="${1:-all}"
-log "运行编号 $RUN_ID，分支 $BRANCH，D 侧到货即存 = $STORE_EFFECTIVE，APC 关闭，代理并发 = $CONCURRENT，压测 $BENCH_TIME 秒，执行：$cmd"
+if [ "$cmd" = batch ]; then
+    # batch 本身不运行测试，只打印这一行，避免把默认配置误认为要测试的配置
+    log "运行编号 $RUN_ID，执行：batch"
+else
+    log "运行编号 $RUN_ID，分支 $BRANCH，D 侧到货即存 = $STORE_EFFECTIVE，APC 关闭，代理并发 = $CONCURRENT，压测 $BENCH_TIME 秒，执行：$cmd"
+fi
 case "$cmd" in
     preflight) stage_preflight ;;
     update)    stage_preflight; stage_update ;;
