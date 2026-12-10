@@ -124,6 +124,15 @@ def load_run(branch, folder):
     }
 
 
+def short_name(run):
+    """报告表头用的短名称：分支 + 前缀总长度。"""
+    match = re.search(r"共享 (\d+) \+ 用户历史 (\d+)", run["info"].get("前缀长度", ""))
+    size = ""
+    if match:
+        size = f"{(int(match.group(1)) + int(match.group(2))) / 1000:.1f}k".replace(".0k", "k")
+    return " ".join(x for x in (run["info"].get("分支", run["branch"]), size) if x)
+
+
 def mean_of(values):
     values = [v for v in values if v is not None]
     return statistics.fmean(values) if values else None
@@ -166,6 +175,7 @@ def main(argv):
                 order.append(parts[0])
 
     good = {b: [r for r in runs if r["branch"] == b and r["ok"]] for b in order}
+    heads = [short_name(good[b][0]) if good[b] else b for b in order]
     bad = {b: [r for r in runs if r["branch"] == b and not r["ok"]] for b in order}
     csv_rows = []
 
@@ -224,7 +234,7 @@ def main(argv):
         values = [r["ttft"]["mean"] for r in good[b]]
         row.append(f"{seconds(min(values))} ~ {seconds(max(values))}" if values else "—")
     rows.append(row)
-    out += table(["指标，秒"] + order, rows)
+    out += table(["指标，秒"] + heads, rows)
     out.append("")
     out.append("第 1 轮是每个用户的第一次请求，缓存里还没有内容；第 2 轮起才能用到缓存。"
                "最后一行反映各次运行之间的波动：两个分支的差距小于这个波动范围时，不能认为它们有差别。")
@@ -253,7 +263,7 @@ def main(argv):
                 row.append(cell)
                 add(f"打点：{section}", label, b, value, len(values))
             rows.append(row)
-        out += table([f"{section}，毫秒"] + order, rows)
+        out += table([f"{section}，毫秒"] + heads, rows)
         out.append("")
 
     # 异常次数
@@ -277,7 +287,7 @@ def main(argv):
         row.append(total)
         add("异常次数合计", "合计", b, float(total), len(good[b]))
     rows.append(row)
-    out += table(["异常次数，各次运行合计（应为 0）"] + order, rows)
+    out += table(["异常次数，各次运行合计（应为 0）"] + heads, rows)
     out.append("")
     out.append("异常的含义：引擎崩溃；PD 缓冲区分配失败（长 prompt 并发传输时缓冲区不够）；"
                "D 侧 PD 到货不完整，改为本地重算；D 侧的 PD 落地没有被确认；"

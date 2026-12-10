@@ -7,9 +7,13 @@
 #           pd_aggregate.py 要和本脚本放在同一个目录。
 #
 # 用法：
-#   功能验证：每个分支跑 1 次，每次压测 120 秒，共约 45 分钟
+#   正式测试：三个分支 × 两种前缀长度（约 6.5k、12k），每个组合跑 3 次，每次压测 1200 秒
+#     bash pd_test.sh batch                共 18 次，约 10 小时
+#   功能验证：所有组合各跑 1 次，每次压测 120 秒
 #     BATCH_REPEATS=1 BENCH_TIME=120 bash pd_test.sh batch
-#   正式测试：每个分支跑 3 次，每次压测 1200 秒，共约 5 小时
+#   只跑其中几个分支（例：另外两个分支），并把以前 batch 的结果并入汇总
+#     BATCH_ONLY="mp-pd-dev-concurrent mp-pd-pd-apc-baseline" \
+#     EXTRA_MANIFESTS=/mnt/nvme1n1/lyd/xx/lmcache_ssd_dir/results/batch_<以前的时间> \
 #     bash pd_test.sh batch
 #   只跑一次完整流程，约 33 分钟
 #     bash pd_test.sh
@@ -76,15 +80,16 @@ PROXY_PORT=9100
 
 # ----------------------------------------------------------------------------
 # batch（连续测试）的安排
-#   BATCH_RUNS 的每一行是一组运行：先是分支名，后面可以跟要额外设置的变量，都可以不写。
-#   运行顺序是轮流的：每一轮把各组各跑一次，一共跑 BATCH_REPEATS 轮。
-#   轮流运行可以让各组运行的测试时间交错开，减少节点负载随时间变化带来的偏差。
+#   要跑的组合 = BATCH_BRANCHES 里的每个分支 × BATCH_LENGTHS 里的每种前缀长度。
+#   前缀长度写成“共享系统提示词的长度 + 用户历史的长度”，单位是 token。
+#   运行顺序是轮流的：每一轮把所有组合各跑一次，一共跑 BATCH_REPEATS 轮。
+#   轮流运行可以让各组合的测试时间交错开，减少节点负载随时间变化带来的偏差。
 # ----------------------------------------------------------------------------
-BATCH_REPEATS="${BATCH_REPEATS:-3}"    # 每一组运行几次
-BATCH_RUNS=(
-    "mp-pd-dev BENCH_SHARED=3000 BENCH_HISTORY=3500"
-    "mp-pd-dev BENCH_SHARED=3000 BENCH_HISTORY=9000"
-)
+BATCH_REPEATS="${BATCH_REPEATS:-3}"    # 每个组合跑几次
+BATCH_BRANCHES="${BATCH_BRANCHES:-mp-pd-dev mp-pd-dev-concurrent mp-pd-pd-apc-baseline}"
+BATCH_LENGTHS="${BATCH_LENGTHS:-3000+3500 3000+9000}"
+BATCH_ONLY="${BATCH_ONLY:-}"           # 只跑其中几个分支时，把分支名写在这里，用空格分开；留空表示全部
+EXTRA_MANIFESTS="${EXTRA_MANIFESTS:-}" # 以前 batch 的结果目录，用空格分开；它们会并入本次的汇总报告
 
 # ----------------------------------------------------------------------------
 # 基础工具
@@ -454,39 +459,62 @@ stage_collect() {
 }
 
 # ----------------------------------------------------------------------------
-# 连续测试：按 BATCH_RUNS 和 BATCH_REPEATS 轮流运行，最后汇总
+# 连续测试：按 BATCH_BRANCHES、BATCH_LENGTHS 和 BATCH_REPEATS 轮流运行，最后汇总
 # ----------------------------------------------------------------------------
 stage_batch() {
-    local total round spec branch extra n dir manifest batch_dir
-    total=$(( ${#BATCH_RUNS[@]} * BATCH_REPEATS ))
+    local total round spec branch lengths bshared bhist n dir group manifest batch_dir m
+    local -a combos=()
+    # 组合：分支 × 前缀长度；BATCH_ONLY 不为空时只保留其中列出的分支
+    for branch in $BATCH_BRANCHES; do
+        if [ -n "$BATCH_ONLY" ] && [[ " $BATCH_ONLY " != *" $branch "* ]]; then
+            continue
+        fi
+        for lengths in $BATCH_LENGTHS; do
+            combos+=("$branch $lengths")
+        done
+    done
+    total=$(( ${#combos[@]} * BATCH_REPEATS ))
     batch_dir="$WORK_DIR/results/batch_$(date +%Y%m%d_%H%M%S)"
     mkdir -p "$batch_dir"
     manifest="$batch_dir/manifest.tsv"
     : > "$manifest"
     # 每次运行的时间 ≈ 拉起服务和收集结果共 13 分钟 + 压测时长
-    log "连续测试开始：${#BATCH_RUNS[@]} 组运行，每组 $BATCH_REPEATS 次，共 $total 次，每次压测 $BENCH_TIME 秒，预计约 $(( total * (13 + BENCH_TIME / 60) )) 分钟"
-    log "运行顺序是轮流的：每一轮把各组各跑一次。汇总结果将写入 $batch_dir"
+    log "连续测试开始：${#combos[@]} 个组合（分支 × 前缀长度），每个组合 $BATCH_REPEATS 次，共 $total 次，每次压测 $BENCH_TIME 秒，预计约 $(( total * (13 + BENCH_TIME / 60) )) 分钟"
+    log "运行顺序是轮流的：每一轮把所有组合各跑一次。汇总结果将写入 $batch_dir"
 
     n=0
     for round in $(seq 1 "$BATCH_REPEATS"); do
-        for spec in "${BATCH_RUNS[@]}"; do
+        for spec in "${combos[@]}"; do
             n=$((n + 1))
             branch="${spec%% *}"
-            extra="${spec#* }"
-            [ "$extra" = "$spec" ] && extra=""
-            step "连续测试：第 $n/$total 次（第 $round 轮），分支 $branch${extra:+，设置 $extra}"
+            lengths="${spec#* }"
+            bshared="${lengths%%+*}"
+            bhist="${lengths#*+}"
+            step "连续测试：第 $n/$total 次（第 $round 轮），分支 $branch，前缀长度 ${bshared}+${bhist}"
             # 每次运行都是一个完整的流程：更新代码、拉起服务、代理、压测、收集
-            if env $extra BRANCH="$branch" bash "$0" all; then
+            if env BENCH_SHARED="$bshared" BENCH_HISTORY="$bhist" BRANCH="$branch" bash "$0" all; then
                 dir=$(cat "$WORK_DIR/last_result_dir" 2>/dev/null)
                 # 用运行标签（含分支、长度等配置）作为汇总时的分组名，
                 # 这样同一分支的不同长度不会被平均到一起
                 group=$(cat "$WORK_DIR/last_result_label" 2>/dev/null)
                 printf '%s\tok\t%s\n' "${group:-$branch}" "$dir" >> "$manifest"
             else
-                printf '%s\tfailed\t\n' "$branch" >> "$manifest"
+                printf '%s\tfailed\t\n' "$branch 前缀 ${bshared}+${bhist}" >> "$manifest"
                 log "第 $n 次运行失败，继续下一次"
             fi
         done
+    done
+
+    # 以前 batch 的运行结果并入本次汇总。注意：只指定本次没有重跑的组合，
+    # 同一个组合重复出现在两份结果里会被重复计算
+    for m in $EXTRA_MANIFESTS; do
+        [ -d "$m" ] && m="$m/manifest.tsv"
+        if [ -f "$m" ]; then
+            cat "$m" >> "$manifest"
+            log "已并入以前的运行结果：$m"
+        else
+            log "警告：找不到 $m，没有并入"
+        fi
     done
 
     step "汇总 $total 次运行的结果"
