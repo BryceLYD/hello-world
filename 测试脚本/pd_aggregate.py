@@ -42,6 +42,7 @@ def percentile(values, fraction):
 def read_ttft(path):
     """压测工具的逐请求 TTFT（秒）。文件不存在或没有有效数据时返回 None。"""
     rows = []
+    generated = []
     if not os.path.isfile(path):
         return None
     with open(path, encoding="utf-8", errors="replace", newline="") as handle:
@@ -49,6 +50,7 @@ def read_ttft(path):
             try:
                 ttft = float(row["ttft"])
                 round_no = int(row["question_id"])
+                generated.append(int(row["generation_tokens"]))
             except (KeyError, TypeError, ValueError):
                 continue  # 没有拿到 TTFT 的请求（出错了），不计入
             rows.append((round_no, ttft))
@@ -59,6 +61,7 @@ def read_ttft(path):
     later = [ttft for no, ttft in rows if no >= 2]
     return {
         "requests": len(rows),
+        "generated": statistics.fmean(generated) if generated else None,
         "mean": statistics.fmean(every),
         "p50": percentile(every, 0.5),
         "first_mean": statistics.fmean(first) if first else None,
@@ -214,6 +217,7 @@ def main(argv):
     # 压测工具的 TTFT
     ttft_metrics = [
         ("每次运行的请求数", "requests", False),
+        ("每次请求的平均生成 token 数", "generated", False),
         ("平均 TTFT，全部请求", "mean", True),
         ("中位 TTFT，全部请求", "p50", True),
         ("平均 TTFT，第 1 轮", "first_mean", True),
