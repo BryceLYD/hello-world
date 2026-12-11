@@ -1,6 +1,6 @@
 # vLLM MooncakeConnector · PD 流程串讲
 
-> **配套文档**：《mp-pd-dev 分支串讲文档》（我们的 MP+PD 连接器）、《PD+APC 消融基线方案串讲》。本文说明 vLLM 原生 MooncakeConnector 的 PD 流程，并与我们的方案逐点对比。
+> **配套文档**：《mp-pd-dev 分支串讲文档》（我们的 MP+PD 连接器）、《全量传输方案完整代码流程串讲》（原名 PD+APC 消融基线方案）。本文说明 vLLM 原生 MooncakeConnector 的 PD 流程，并与我们的方案逐点对比。
 > **代码基线**：vLLM main @ `66360a5cd0`（2026-11-03）。文件 `vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py`（下文简称 `mc`）与同目录 `mooncake_utils.py`（下文简称 `utils`）。节点上的 vLLM 版本更早，核心机制相同；租约心跳、布局缓存、调度器与工人拆分是新版的内容，核对时以节点文件为准。
 > **整理日期**：2026-12-02
 
@@ -103,7 +103,7 @@ MooncakeConnector 只认 vLLM 自带的前缀缓存（APC），参与方式有�
 
 ## 6. 与我们方案的对比
 
-| 维度 | MooncakeConnector | 原方案（mp-pd-dev） | 基线（PD+APC） |
+| 维度 | MooncakeConnector | 原方案（mp-pd-dev） | 全量传输方案（mp-pd-pd-apc-baseline） |
 | :-- | :-- | :-- | :-- |
 | 传输单位 | 请求 + 块号 | 内容 chunk（哈希键） | 内容 chunk |
 | 握手方向 | D → P 拉取 | P → D 分配请求 | 同原方案 |
@@ -120,5 +120,5 @@ MooncakeConnector 只认 vLLM 自带的前缀缓存（APC），参与方式有�
 ## 7. 对我们的启示
 
 1. **协商放在 D 侧，且不占 P 的 forward 线程。** Mooncake 让 D 先决定要多少，P 只是执行；我们的方案是 P 同步发起、等 D 回报再剔除。《TTFT 优化分析》的 P1（发货异步化）和 P0（两腿并发）要解决的就是这个差异，Mooncake 的“D 发起、P 执行”是现成的参考。
-2. **它只认 APC。** Mooncake 没有跨请求的持久缓存：APC 被驱逐后 D 只能重新拉。我们账本多出的 L1 那条腿正是补这个缺口，也是基线分支要量化的东西。
-3. **对比测试时的归因。** 原方案相对 Mooncake 多出的是：接收缓冲的一次中转、P 侧同步握手、D 侧准备串行；多出的是 L1 这条腿。基线分支把 L1 腿拿掉后仍保留前三项，因此“原方案 − 基线”只量 L1 腿，“原方案 − MultiConnector”才是整体架构差。
+2. **它只认 APC。** Mooncake 没有跨请求的持久缓存：APC 被驱逐后 D 只能重新拉。我们账本多出的 L1 那条腿正是补这个缺口，也是全量传输方案要量化的东西。
+3. **对比测试时的归因。** 原方案相对 Mooncake 多出的是：接收缓冲的一次中转、P 侧同步握手、D 侧准备串行；多出的是 L1 这条腿。全量传输方案把 L1 腿拿掉后仍保留前三项，因此“原方案 − 全量传输方案”只量 L1 腿，“原方案 − MultiConnector”才是整体架构差。
