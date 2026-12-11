@@ -375,7 +375,7 @@ stage_test() {
 
 stage_collect() {
     step "[6/6] 收集、分析并归档结果"
-    local out errors p_ad d_ad p_lm d_lm a b v
+    local out errors p_ad d_ad p_lm d_lm a b v bad
     sleep 5    # 等最后几条打点记录写完
     out="$WORK_DIR/results/${RUN_ID}_${LABEL}"
     mkdir -p "$out/extra"
@@ -428,6 +428,17 @@ stage_collect() {
     v=$(to_d "grep -o 'Prefix cache hit rate: [0-9.]*%' $WORK_DIR/vllm_server.log | awk '{s+=\$5; n++} END {print (n>0)? s/n : 0}'" 2>/dev/null)
     v=${v:-0}
     echo "供参考：D 侧 vLLM 日志里 APC 命中率的平均值为 $(printf '%.1f' "$v")%，APC 关闭时应接近 0"
+
+    # 有异常时，把两侧的 vLLM 日志和代理日志保存下来，方便事后排查
+    bad=$(awk -F'\t' '{s += $2} END {print s + 0}' "$out/extra/health.tsv")
+    if [ "$bad" -gt 0 ]; then
+        mkdir -p "$out/extra/logs"
+        cp "$WORK_DIR/vllm_server.log" "$out/extra/logs/p_vllm_server.log" 2>/dev/null
+        cp "$WORK_DIR/proxy.log" "$out/extra/logs/proxy.log" 2>/dev/null
+        scp -q -o BatchMode=yes -o StrictHostKeyChecking=no \
+            "root@$D_HOST:$WORK_DIR/vllm_server.log" "$out/extra/logs/d_vllm_server.log" 2>/dev/null
+        log "检测到 $bad 处异常，两侧的 vLLM 日志和代理日志已保存到 $out/extra/logs"
+    fi
 
     # 6. 记录本轮的代码版本和配置
     p_ad=$(p_exec "git -C $ASCEND_REPO rev-parse --short HEAD")
