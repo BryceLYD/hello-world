@@ -15,6 +15,12 @@
 #     BATCH_ONLY="mp-pd-dev-concurrent mp-pd-pd-apc-baseline" \
 #     EXTRA_MANIFESTS=/mnt/nvme1n1/lyd/xx/lmcache_ssd_dir/results/batch_<以前的时间> \
 #     bash pd_test.sh batch
+#   换一种压测工具：vllm bench serve 是 vLLM 自带的压测命令，发的是一批互相独立的单轮请求，
+#   用来补充 TPOT、ITL、吞吐这些标准指标。其余步骤（更新代码、拉起服务、代理、收集）都一样
+#     BENCH_TOOL=vllm_bench bash pd_test.sh           只跑一次，请求数 = 压测时长 × QPS
+#     BENCH_TOOL=vllm_bench bash pd_test.sh batch     连续测试，18 次，约 10 小时
+#     BATCH_TOOLS="multi_round_qa vllm_bench" bash pd_test.sh batch
+#                                                    两种工具各跑一遍，36 次，约 20 小时
 #   只跑一次完整流程，约 33 分钟
 #     bash pd_test.sh
 #   只跑某一步，步骤名见下面 [n/6] 的标题
@@ -65,9 +71,14 @@ CONCURRENT="${CONCURRENT:-}"            # 代理是否同时发出 prefill 和 d
 SMOKE_TEST="${SMOKE_TEST:-1}"           # 压测前是否先发一条短请求检查链路
 BENCH_TIME="${BENCH_TIME:-1200}"        # 压测持续多少秒。功能验证时可以设为 120
 BENCH_TIMEOUT="${BENCH_TIMEOUT:-$(( BENCH_TIME + 600 ))}"   # 压测最多运行多少秒，超过就强制停止
-BENCH_SHARED="${BENCH_SHARED:-3000}"    # 共享系统提示词的长度（token）
-BENCH_HISTORY="${BENCH_HISTORY:-3500}"  # 每个用户自己的历史提示词长度（token）
-BENCH_ARGS="--num-users 10 --num-rounds 8 --qps 0.3 --shared-system-prompt $BENCH_SHARED --user-history-prompt $BENCH_HISTORY --answer-len 128 --model Qwen3-32B --time $BENCH_TIME --base-url http://127.0.0.1:9100/v1"
+BENCH_SHARED="${BENCH_SHARED:-3000}"    # 所有请求共用部分的长度（token）：multi_round_qa 里是共享系统提示词，vllm bench 里是共用前缀
+BENCH_HISTORY="${BENCH_HISTORY:-3500}"  # 每个请求独有部分的长度（token）：multi_round_qa 里是用户自己的历史提示词，vllm bench 里是随机内容
+BENCH_QPS="${BENCH_QPS:-0.3}"           # 每秒发出多少个请求
+BENCH_ANSWER="${BENCH_ANSWER:-128}"     # 每个请求生成多少个 token
+BENCH_MODEL="${BENCH_MODEL:-Qwen3-32B}" # 请求里填的模型名，即 vLLM 启动时的 --served-model-name
+BENCH_TOOL="${BENCH_TOOL:-multi_round_qa}"   # 压测工具：multi_round_qa（多轮对话）或 vllm_bench（vllm bench serve，单轮请求）
+BENCH_MODEL_PATH="${BENCH_MODEL_PATH:-/mnt/nvme1n1/models/Qwen3-32B}"   # 模型在本机的路径，vllm bench serve 用它加载分词器来统计 token 数
+BENCH_ARGS="--num-users 10 --num-rounds 8 --qps $BENCH_QPS --shared-system-prompt $BENCH_SHARED --user-history-prompt $BENCH_HISTORY --answer-len $BENCH_ANSWER --model $BENCH_MODEL --time $BENCH_TIME --base-url http://127.0.0.1:9100/v1"
 
 # 并发代理分支要测试的功能就是“代理同时发出两个请求”，所以这个分支默认开启并发
 if [ -z "$CONCURRENT" ]; then
@@ -80,7 +91,7 @@ PROXY_PORT=9100
 
 # ----------------------------------------------------------------------------
 # batch（连续测试）的安排
-#   要跑的组合 = BATCH_BRANCHES 里的每个分支 × BATCH_LENGTHS 里的每种前缀长度。
+#   要跑的组合 = BATCH_BRANCHES 里的每个分支 × BATCH_LENGTHS 里的每种前缀长度 × BATCH_TOOLS 里的每种压测工具。
 #   前缀长度写成“共享系统提示词的长度 + 用户历史的长度”，单位是 token。
 #   运行顺序是轮流的：每一轮把所有组合各跑一次，一共跑 BATCH_REPEATS 轮。
 #   轮流运行可以让各组合的测试时间交错开，减少节点负载随时间变化带来的偏差。
@@ -88,6 +99,7 @@ PROXY_PORT=9100
 BATCH_REPEATS="${BATCH_REPEATS:-3}"    # 每个组合跑几次
 BATCH_BRANCHES="${BATCH_BRANCHES:-mp-pd-dev mp-pd-dev-concurrent mp-pd-pd-apc-baseline}"
 BATCH_LENGTHS="${BATCH_LENGTHS:-3000+3500 3000+9000}"
+BATCH_TOOLS="${BATCH_TOOLS:-$BENCH_TOOL}"  # 用哪些压测工具，用空格分开。默认只用在命令前设置的 BENCH_TOOL
 BATCH_ONLY="${BATCH_ONLY:-}"           # 只跑其中几个分支时，把分支名写在这里，用空格分开；留空表示全部
 EXTRA_MANIFESTS="${EXTRA_MANIFESTS:-}" # 以前 batch 的结果目录，用空格分开；它们会并入本次的汇总报告
 
@@ -202,6 +214,59 @@ hc() {
     printf '  %-36s %s\n' "$1" "${2:-0}"
 }
 
+# 找到 vllm bench serve 这次写出的结果文件（JSON）。同名前缀的 .pytorch.json 是另一种格式，不取
+bench_json() {
+    ls "$VBENCH_OUT"/*.json 2>/dev/null | grep -v '\.pytorch\.json$' | head -n 1
+}
+
+# 读出 vllm bench serve 结果文件里的一个数值。$1 是文件在容器里的路径，$2 是键名
+bench_value() {
+    docker exec -i "$C" python3 - "$1" "$2" <<'PY'
+import json
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as handle:
+        print(json.load(handle).get(sys.argv[2], 0))
+except (OSError, ValueError) as exc:
+    sys.exit(f"读不出结果文件：{exc}")
+PY
+}
+
+# 确认压测工具的名字写对了
+check_tool() {
+    case "$1" in
+        multi_round_qa|vllm_bench) ;;
+        *) die "压测工具只能是 multi_round_qa 或 vllm_bench，现在是：$1" ;;
+    esac
+}
+
+# 新版 vllm 默认不在结果文件里保存逐条请求的数据，要加 --save-detailed；旧版没有这个参数，也不需要它。
+# 检查结果记在 BENCH_DETAILED_CHECKED 里，每次运行只检查一次。
+# 注意：要直接调用它，不能放在 $(...) 里调用，那样加上的参数留不到外层
+bench_add_detailed() {
+    [ -z "${BENCH_DETAILED_CHECKED:-}" ] || return 0
+    BENCH_DETAILED_CHECKED=1
+    if p_exec "vllm bench serve --help 2>&1" | grep -q -- '--save-detailed'; then
+        VBENCH_ARGS="$VBENCH_ARGS --save-detailed"
+    fi
+}
+
+# 确认容器里的 vllm 带有 vllm bench serve
+bench_check() {
+    local help_text
+    help_text=$(p_exec "vllm bench serve --help 2>&1") \
+        || die "在容器里执行 vllm bench serve --help 失败，输出如下：
+$help_text"
+    echo "$help_text" | grep -q -- '--save-result' \
+        || die "容器里的 vllm 没有 vllm bench serve 这个子命令（vLLM 0.8.0 起才有）。vllm bench serve --help 的输出如下：
+$help_text"
+    p_exec "test -f $BENCH_MODEL_PATH/tokenizer_config.json" \
+        || die "容器里找不到 $BENCH_MODEL_PATH/tokenizer_config.json。vllm bench serve 用模型目录里的分词器统计 token 数，模型在别的位置时用 BENCH_MODEL_PATH 指定"
+    bench_add_detailed
+    log "容器里的 vllm bench serve 可以使用"
+}
+
 # ----------------------------------------------------------------------------
 # 各步骤
 # ----------------------------------------------------------------------------
@@ -216,6 +281,10 @@ stage_preflight() {
     to_d "test -f $AUTO_SH" \
         || die "D 节点没有 $AUTO_SH（D 节点的 auto.sh）"
     log "两个节点的容器和 auto.sh 都在"
+    # 在拉起服务之前就确认压测工具可用，免得白等 10 分钟
+    if [ "$BENCH_TOOL" = vllm_bench ]; then
+        bench_check
+    fi
 }
 
 stage_update() {
@@ -349,27 +418,50 @@ smoke_test() {
 
 stage_test() {
     step "[5/6] 运行压测，大约需要 $(( BENCH_TIME / 60 + 1 )) 分钟"
-    local started bench_pid
-    log "python multi-round-qa.py $BENCH_ARGS"
+    local started bench_pid beat=0
     started=$(date +%s)
     # 清掉上一次运行可能残留的压测进程，以及上一次的结果文件。
     # 结果文件压测结束后才会写出，先删掉才能确认这次确实生成了新结果
-    docker exec "$C" pkill -f "multi-round-qa.py" 2>/dev/null
-    p_exec "rm -f $BENCH_DIR/summary.csv"
-    p_exec "cd $BENCH_DIR && python multi-round-qa.py $BENCH_ARGS" 2>&1 | tee "$WORK_DIR/multi_round_qa.log" &
+    if [ "$BENCH_TOOL" = vllm_bench ]; then
+        # 分步运行时“检查”那一步可能没有执行过，所以这里也要确认一次参数
+        bench_add_detailed
+        log "vllm bench serve $VBENCH_ARGS"
+        log "共 $VBENCH_NUM 个请求，每个请求 = 共用前缀 $BENCH_SHARED + 独有内容 $BENCH_HISTORY 个 token，生成 $BENCH_ANSWER 个 token"
+        docker exec "$C" pkill -f "$BENCH_TOOL_NAME" 2>/dev/null
+        p_exec "rm -rf $VBENCH_OUT && mkdir -p $VBENCH_OUT"
+        # 去掉 http_proxy 等变量：带着它们，发往 127.0.0.1 的请求会被送到公司代理
+        p_exec "env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY vllm bench serve $VBENCH_ARGS" 2>&1 | tee "$WORK_DIR/$BENCH_LOG" &
+    else
+        log "python multi-round-qa.py $BENCH_ARGS"
+        docker exec "$C" pkill -f "$BENCH_TOOL_NAME" 2>/dev/null
+        p_exec "rm -f $BENCH_DIR/summary.csv"
+        p_exec "cd $BENCH_DIR && python multi-round-qa.py $BENCH_ARGS" 2>&1 | tee "$WORK_DIR/$BENCH_LOG" &
+    fi
     bench_pid=$!
     # 压测卡住时不能一直等下去，否则后面的运行都无法开始
     while kill -0 "$bench_pid" 2>/dev/null; do
         sleep 15
+        # vllm bench serve 在结束前不输出进度，这里每分钟报告一次。
+        # 代理每处理完一个请求的首个响应，会在 proxy.trace 里写一条 first_chunk 记录
+        if [ "$BENCH_TOOL" = vllm_bench ] && [ $(( $(date +%s) - started )) -ge $(( (beat + 1) * 60 )) ]; then
+            beat=$((beat + 1))
+            log "压测已运行 $beat 分钟，代理累计处理了 $(count_t 'kind=first_chunk' "$WORK_DIR/proxy.trace") 个请求"
+        fi
         if [ $(( $(date +%s) - started )) -ge "$BENCH_TIMEOUT" ]; then
-            docker exec "$C" pkill -f "multi-round-qa.py" 2>/dev/null
+            docker exec "$C" pkill -f "$BENCH_TOOL_NAME" 2>/dev/null
             sleep 5
             kill "$bench_pid" 2>/dev/null
-            die "压测超过 $(( BENCH_TIMEOUT / 60 )) 分钟仍未结束，已强制停止。请查看 $WORK_DIR/multi_round_qa.log"
+            die "压测超过 $(( BENCH_TIMEOUT / 60 )) 分钟仍未结束，已强制停止。请查看 $WORK_DIR/$BENCH_LOG"
         fi
     done
-    p_exec "test -s $BENCH_DIR/summary.csv" \
-        || die "压测没有生成 summary.csv，请查看 $WORK_DIR/multi_round_qa.log"
+    if [ "$BENCH_TOOL" = vllm_bench ]; then
+        VBENCH_JSON=$(bench_json)
+        [ -n "$VBENCH_JSON" ] && [ -s "$VBENCH_JSON" ] \
+            || die "压测没有生成结果文件（JSON），请查看 $WORK_DIR/$BENCH_LOG"
+    else
+        p_exec "test -s $BENCH_DIR/summary.csv" \
+            || die "压测没有生成 summary.csv，请查看 $WORK_DIR/$BENCH_LOG"
+    fi
     log "压测结束，用时 $(( ($(date +%s) - started) / 60 )) 分钟"
 }
 
@@ -380,10 +472,20 @@ stage_collect() {
     out="$WORK_DIR/results/${RUN_ID}_${LABEL}"
     mkdir -p "$out/extra"
 
-    # 1. 用 test.py 读出压测结果
-    p_exec "cd $BENCH_DIR && python test.py" > "$out/multi_round_qa_result.txt" 2>&1 \
-        || log "警告：test.py 报错了，内容见 $out/multi_round_qa_result.txt"
-    log "压测结果：$out/multi_round_qa_result.txt"
+    # 1. 取出压测工具的结果
+    if [ "$BENCH_TOOL" = vllm_bench ]; then
+        VBENCH_JSON=$(bench_json)
+        [ -n "$VBENCH_JSON" ] && [ -s "$VBENCH_JSON" ] \
+            || die "找不到 vllm bench serve 的结果文件，请先运行 bash pd_test.sh test"
+        # vllm bench serve 的汇总表在压测日志的最后。原始结果（JSON）里还有每条请求的数据
+        sed -n '/Serving Benchmark Result/,$p' "$WORK_DIR/$BENCH_LOG" > "$out/vllm_bench_result.txt"
+        [ -s "$out/vllm_bench_result.txt" ] || cp "$WORK_DIR/$BENCH_LOG" "$out/vllm_bench_result.txt"
+        log "压测结果：$out/vllm_bench_result.txt"
+    else
+        p_exec "cd $BENCH_DIR && python test.py" > "$out/multi_round_qa_result.txt" 2>&1 \
+            || log "警告：test.py 报错了，内容见 $out/multi_round_qa_result.txt"
+        log "压测结果：$out/multi_round_qa_result.txt"
+    fi
 
     # 2. 把 D 节点的打点文件取到本机
     scp -q -o BatchMode=yes -o StrictHostKeyChecking=no \
@@ -401,8 +503,12 @@ stage_collect() {
     cp "$WORK_DIR/d.trace" "$WORK_DIR/p.trace" "$WORK_DIR/proxy.trace" "$out/"
 
     # 附带保存压测的原始数据和日志（下次运行会被覆盖）
-    p_exec "cat $BENCH_DIR/summary.csv" > "$out/extra/summary.csv" 2>/dev/null
-    cp "$WORK_DIR/multi_round_qa.log" "$out/extra/" 2>/dev/null
+    if [ "$BENCH_TOOL" = vllm_bench ]; then
+        cp "$VBENCH_JSON" "$out/extra/vllm_bench.json"
+    else
+        p_exec "cat $BENCH_DIR/summary.csv" > "$out/extra/summary.csv" 2>/dev/null
+    fi
+    cp "$WORK_DIR/$BENCH_LOG" "$out/extra/" 2>/dev/null
 
     # 5. 结果检查：统计几类异常的出现次数，正常情况下都应该为 0
     echo "结果检查（下面的次数都应该为 0）："
@@ -420,8 +526,14 @@ stage_collect() {
     if [ "$CONCURRENT" = 1 ]; then
         hc "D 侧等待预告的传输超时" "$(count_d 'announced PD transfer incomplete')"
     fi
-    errors=$(grep -cE "raised (APIError|ReadTimeout|RemoteProtocolError|TimeoutError)" \
-        "$WORK_DIR/multi_round_qa.log" 2>/dev/null)
+    if [ "$BENCH_TOOL" = vllm_bench ]; then
+        # vllm bench serve 把失败的请求数记在结果文件里
+        errors=$(bench_value "$VBENCH_JSON" failed) \
+            || die "读不出 vllm bench serve 的结果文件 $VBENCH_JSON"
+    else
+        errors=$(grep -cE "raised (APIError|ReadTimeout|RemoteProtocolError|TimeoutError)" \
+            "$WORK_DIR/$BENCH_LOG" 2>/dev/null)
+    fi
     hc "压测工具报错的请求" "$errors"
 
     # 供参考的一项：APC 关闭时，D 侧日志里的 APC 命中率应该接近 0
@@ -445,6 +557,8 @@ stage_collect() {
     d_ad=$(node_exec D "git -C $ASCEND_REPO rev-parse --short HEAD")
     p_lm=$(p_exec "git -C $LMCACHE_REPO rev-parse --short HEAD")
     d_lm=$(node_exec D "git -C $LMCACHE_REPO rev-parse --short HEAD")
+    # 分步运行时“检查”那一步可能没有执行过，所以记录命令之前再确认一次参数
+    [ "$BENCH_TOOL" = vllm_bench ] && bench_add_detailed
     {
         echo "运行编号: $RUN_ID"
         echo "分支: $BRANCH"
@@ -454,9 +568,16 @@ stage_collect() {
         echo "代理运行位置: ${PROXY_RUN_AT:-未记录}"
         echo "APC: P 侧和 D 侧都关闭"
         echo "D 侧到货即存: $STORE_EFFECTIVE"
+        echo "压测工具: $BENCH_TOOL_NAME"
         echo "压测时长（秒）: $BENCH_TIME"
         echo "前缀长度: 共享 $BENCH_SHARED + 用户历史 $BENCH_HISTORY"
-        echo "测试命令: python multi-round-qa.py $BENCH_ARGS"
+        if [ "$BENCH_TOOL" = vllm_bench ]; then
+            echo "请求数: $VBENCH_NUM（压测时长 × 每秒请求数 $BENCH_QPS）"
+            echo "每个请求: 共用前缀 $BENCH_SHARED + 独有内容 $BENCH_HISTORY 个 token，生成 $BENCH_ANSWER 个 token"
+            echo "测试命令: vllm bench serve $VBENCH_ARGS"
+        else
+            echo "测试命令: python multi-round-qa.py $BENCH_ARGS"
+        fi
         echo "D 节点: $D_HOST    P 节点: $P_HOST"
     } > "$out/extra/run_info.txt"
 
@@ -473,15 +594,17 @@ stage_collect() {
 # 连续测试：按 BATCH_BRANCHES、BATCH_LENGTHS 和 BATCH_REPEATS 轮流运行，最后汇总
 # ----------------------------------------------------------------------------
 stage_batch() {
-    local total round spec branch lengths bshared bhist n dir group manifest batch_dir m
+    local total round spec branch lengths tool name bshared bhist n dir group manifest batch_dir m
     local -a combos=()
-    # 组合：分支 × 前缀长度；BATCH_ONLY 不为空时只保留其中列出的分支
-    for branch in $BATCH_BRANCHES; do
-        if [ -n "$BATCH_ONLY" ] && [[ " $BATCH_ONLY " != *" $branch "* ]]; then
-            continue
-        fi
-        for lengths in $BATCH_LENGTHS; do
-            combos+=("$branch $lengths")
+    # 组合：分支 × 前缀长度 × 压测工具；BATCH_ONLY 不为空时只保留其中列出的分支
+    for tool in $BATCH_TOOLS; do
+        for branch in $BATCH_BRANCHES; do
+            if [ -n "$BATCH_ONLY" ] && [[ " $BATCH_ONLY " != *" $branch "* ]]; then
+                continue
+            fi
+            for lengths in $BATCH_LENGTHS; do
+                combos+=("$branch $lengths $tool")
+            done
         done
     done
     total=$(( ${#combos[@]} * BATCH_REPEATS ))
@@ -490,7 +613,7 @@ stage_batch() {
     manifest="$batch_dir/manifest.tsv"
     : > "$manifest"
     # 每次运行的时间 ≈ 拉起服务和收集结果共 13 分钟 + 压测时长
-    log "连续测试开始：${#combos[@]} 个组合（分支 × 前缀长度），每个组合 $BATCH_REPEATS 次，共 $total 次，每次压测 $BENCH_TIME 秒，预计约 $(( total * (13 + BENCH_TIME / 60) )) 分钟"
+    log "连续测试开始：${#combos[@]} 个组合（分支 × 前缀长度 × 压测工具），压测工具：$BATCH_TOOLS，每个组合 $BATCH_REPEATS 次，共 $total 次，每次压测 $BENCH_TIME 秒，预计约 $(( total * (13 + BENCH_TIME / 60) )) 分钟"
     log "运行顺序是轮流的：每一轮把所有组合各跑一次。汇总结果将写入 $batch_dir"
 
     n=0
@@ -499,18 +622,22 @@ stage_batch() {
             n=$((n + 1))
             branch="${spec%% *}"
             lengths="${spec#* }"
+            tool="${lengths##* }"
+            lengths="${lengths% *}"
             bshared="${lengths%%+*}"
             bhist="${lengths#*+}"
-            step "连续测试：第 $n/$total 次（第 $round 轮），分支 $branch，前缀长度 ${bshared}+${bhist}"
+            name="$branch 前缀 ${bshared}+${bhist}"
+            [ "$tool" = vllm_bench ] && name="$name，vllm bench"
+            step "连续测试：第 $n/$total 次（第 $round 轮），分支 $branch，前缀长度 ${bshared}+${bhist}，压测工具 $tool"
             # 每次运行都是一个完整的流程：更新代码、拉起服务、代理、压测、收集
-            if env BENCH_SHARED="$bshared" BENCH_HISTORY="$bhist" BRANCH="$branch" bash "$0" all; then
+            if env BENCH_TOOL="$tool" BENCH_SHARED="$bshared" BENCH_HISTORY="$bhist" BRANCH="$branch" bash "$0" all; then
                 dir=$(cat "$WORK_DIR/last_result_dir" 2>/dev/null)
                 # 用运行标签（含分支、长度等配置）作为汇总时的分组名，
                 # 这样同一分支的不同长度不会被平均到一起
                 group=$(cat "$WORK_DIR/last_result_label" 2>/dev/null)
-                printf '%s\tok\t%s\n' "${group:-$branch}" "$dir" >> "$manifest"
+                printf '%s\tok\t%s\n' "${group:-$name}" "$dir" >> "$manifest"
             else
-                printf '%s\tfailed\t\n' "$branch 前缀 ${bshared}+${bhist}" >> "$manifest"
+                printf '%s\tfailed\t\n' "$name" >> "$manifest"
                 log "第 $n 次运行失败，继续下一次"
             fi
         done
@@ -555,6 +682,21 @@ esac
 case "$BENCH_TIME" in
     ''|*[!0-9]*) die "BENCH_TIME 应该是秒数，现在是：$BENCH_TIME" ;;
 esac
+check_tool "$BENCH_TOOL"
+for tool in $BATCH_TOOLS; do
+    check_tool "$tool"
+done
+
+# vllm bench serve 的参数。它发出的是互相独立的单轮请求，没有“用户数”和“轮数”：
+#   请求数 = 压测时长 × 每秒请求数，按这个请求数发完，正好用完压测时长
+#   每个请求 = 共用前缀（BENCH_SHARED 个 token）+ 只属于这个请求的内容（BENCH_HISTORY 个 token），
+#   相当于 multi_round_qa 里每个用户第 1 轮的请求
+VBENCH_OUT="$WORK_DIR/vllm_bench_out"    # vllm bench serve 的结果文件（JSON）放在这里
+VBENCH_NUM=$(awk -v t="$BENCH_TIME" -v q="$BENCH_QPS" 'BEGIN { printf "%.0f", t * q }')
+case "$VBENCH_NUM" in
+    ''|*[!0-9]*|0) die "压测时长 × 每秒请求数应该大于 0，现在算出的请求数是：$VBENCH_NUM（BENCH_TIME=$BENCH_TIME，BENCH_QPS=$BENCH_QPS）" ;;
+esac
+VBENCH_ARGS="--backend openai --base-url http://127.0.0.1:$PROXY_PORT --endpoint /v1/completions --model $BENCH_MODEL --tokenizer $BENCH_MODEL_PATH --dataset-name random --random-prefix-len $BENCH_SHARED --random-input-len $BENCH_HISTORY --random-output-len $BENCH_ANSWER --num-prompts $VBENCH_NUM --request-rate $BENCH_QPS --temperature 0 --ignore-eos --disable-tqdm --metric-percentiles 50,90,99 --save-result --result-dir $VBENCH_OUT"
 
 # 基线分支在代码里固定关闭 D 侧的 L1 闭环，所以对它按 false 处理
 if [ "$BRANCH" = mp-pd-pd-apc-baseline ]; then
@@ -570,13 +712,22 @@ APC_SED_OFF='s/(^|[[:space:]])--enable-prefix-caching([[:space:]]|$)/\1--no-enab
 
 LABEL="${BRANCH}_store-through-${STORE_EFFECTIVE}_p${BENCH_SHARED}+${BENCH_HISTORY}"
 [ "$CONCURRENT" = 1 ] && LABEL="${LABEL}_concurrent"
+# vllm bench 的结果在汇总里单独成组，不和 multi_round_qa 的结果平均到一起
+if [ "$BENCH_TOOL" = vllm_bench ]; then
+    LABEL="${LABEL}_vllm-bench"
+    BENCH_TOOL_NAME="vllm bench serve"    # 也是用来识别压测进程的字符串
+    BENCH_LOG="vllm_bench.log"
+else
+    BENCH_TOOL_NAME="multi-round-qa.py"
+    BENCH_LOG="multi_round_qa.log"
+fi
 
 cmd="${1:-all}"
 if [ "$cmd" = batch ]; then
     # batch 本身不运行测试，只打印这一行，避免把默认配置误认为要测试的配置
     log "运行编号 $RUN_ID，执行：batch"
 else
-    log "运行编号 $RUN_ID，分支 $BRANCH，D 侧到货即存 = $STORE_EFFECTIVE，APC 关闭，代理并发 = $CONCURRENT，压测 $BENCH_TIME 秒，执行：$cmd"
+    log "运行编号 $RUN_ID，分支 $BRANCH，D 侧到货即存 = $STORE_EFFECTIVE，APC 关闭，代理并发 = $CONCURRENT，压测工具 $BENCH_TOOL_NAME，压测 $BENCH_TIME 秒，执行：$cmd"
 fi
 case "$cmd" in
     preflight) stage_preflight ;;

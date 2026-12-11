@@ -8,20 +8,27 @@
 manifest.tsv 由 pd_test.sh 生成，每行是一次运行：
     分支 <制表符> ok 或 failed <制表符> 结果文件夹
 
-每个结果文件夹里读取四个文件：
-    extra/summary.csv       压测工具的逐请求结果
+每个结果文件夹里读取这些文件：
+    extra/summary.csv       压测工具的逐请求结果，来自 multi-round-qa.py
+    extra/vllm_bench.json   压测工具的逐请求结果，来自 vllm bench serve。一次运行只会有其中一种
     pd_trace_summary.txt    打点汇总表
-    extra/run_info.txt      本轮的配置和代码版本
+    extra/run_info.txt      本轮的配置和代码版本，其中“压测工具”一项说明用的是哪种压测工具
     extra/health.tsv        异常日志的出现次数
 
 在输出目录里生成 汇总.md（报告）和 汇总.csv（明细）。只依赖 Python 标准库。
 """
 
 import csv
+import json
+import math
 import os
 import re
 import statistics
 import sys
+
+# run_info.txt 里“压测工具”一项的两种取值
+TOOL_QA = "multi-round-qa.py"
+TOOL_BENCH = "vllm bench serve"
 
 # 打点汇总表的一行：侧、角色、记录类型、指标、数量、平均值、中位数、p90、最大值
 TRACE_ROW = re.compile(
@@ -70,6 +77,100 @@ def read_ttft(path):
     }
 
 
+def spread(values, fraction):
+    """分位数（线性插值），算法和 vllm bench serve 相同。"""
+    ordered = sorted(values)
+    pos = fraction * (len(ordered) - 1)
+    low = math.floor(pos)
+    high = min(low + 1, len(ordered) - 1)
+    return ordered[low] + (ordered[high] - ordered[low]) * (pos - low)
+
+
+def read_bench(path):
+    """vllm bench serve 的结果文件（JSON），各项时间统一换算成毫秒。
+
+    文件不存在、不是 JSON 或没有成功的请求时返回 None。
+    算法和 vllm bench serve 相同，只统计成功的请求：
+    TPOT =（整条请求的耗时 - TTFT）÷（生成的 token 数 - 1），ITL 是相邻两个 token 的间隔。
+    """
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    ttfts = data.get("ttfts") if isinstance(data, dict) else None
+    if not ttfts:
+        return None
+    itls = data.get("itls") or []
+    inputs = data.get("input_lens") or []
+    outputs = data.get("output_lens") or []
+    errors = data.get("errors")
+
+    def take(name):
+        """结果文件里的一项汇总值；它不是数字时返回 None。"""
+        value = data.get(name)
+        return value if isinstance(value, (int, float)) else None
+
+    # 失败的请求：结果里有 errors 时看它，没有时（旧版本的 vllm）看 TTFT 是否为 0
+    done = []
+    for i, ttft in enumerate(ttfts):
+        failed = errors[i] if isinstance(errors, list) and i < len(errors) else ttft <= 0
+        if not failed:
+            done.append(i)
+    if not done:
+        return None
+
+    ttft_ms = [ttfts[i] * 1000 for i in done]
+    gaps, tpots, totals, sizes = [], [], [], []
+    for i in done:
+        # 整条请求的耗时 = TTFT + 各个 token 间隔之和
+        gap = itls[i] if i < len(itls) else []
+        total = ttfts[i] + sum(gap)
+        size = outputs[i] if i < len(outputs) else 0
+        gaps.extend(x * 1000 for x in gap)
+        totals.append(total * 1000)
+        sizes.append(size)
+        if size > 1:
+            tpots.append((total - ttfts[i]) * 1000 / (size - 1))
+
+    def stat(values, fraction=None):
+        """平均值或分位数，单位是毫秒。没有数据时返回 None。"""
+        if not values:
+            return None
+        return statistics.fmean(values) if fraction is None else spread(values, fraction)
+
+    duration = take("duration")
+    rate = take("request_throughput")
+    speed = take("output_throughput")
+    if rate is None and duration:
+        rate = len(done) / duration
+    if speed is None and duration:
+        speed = sum(sizes) / duration
+    own_inputs = [inputs[i] for i in done if i < len(inputs)]
+    return {
+        "requests": len(done),
+        "failed": len(ttfts) - len(done),
+        "input": statistics.fmean(own_inputs) if own_inputs else None,
+        "output": statistics.fmean(sizes),
+        "ttft_mean": stat(ttft_ms),
+        "ttft_p50": stat(ttft_ms, 0.5),
+        "ttft_p90": stat(ttft_ms, 0.9),
+        "ttft_p99": stat(ttft_ms, 0.99),
+        "tpot_mean": stat(tpots),
+        "tpot_p50": stat(tpots, 0.5),
+        "tpot_p99": stat(tpots, 0.99),
+        "itl_mean": stat(gaps),
+        "itl_p99": stat(gaps, 0.99),
+        "e2el_mean": stat(totals),
+        "e2el_p50": stat(totals, 0.5),
+        "e2el_p99": stat(totals, 0.99),
+        "rps": rate,
+        "tps": speed,
+    }
+
+
 def read_trace(path):
     """打点汇总表：{(侧, 角色, 记录类型, 指标): (数量, 平均, 中位, p90, 最大)}。"""
     rows = {}
@@ -111,18 +212,29 @@ def load_run(branch, folder):
     folder = folder.strip()
     if not folder or not os.path.isdir(folder):
         return {"branch": branch, "ok": False, "why": "结果文件夹不存在"}
-    ttft = read_ttft(os.path.join(folder, "extra", "summary.csv"))
+    extra = os.path.join(folder, "extra")
+    info = read_pairs(os.path.join(extra, "run_info.txt"), ": ")
+    # run_info.txt 里没有“压测工具”这一项的，是以前用 multi-round-qa.py 跑出的结果
+    tool = info.get("压测工具", TOOL_QA)
+    bench = ttft = None
+    if tool == TOOL_BENCH:
+        bench = read_bench(os.path.join(extra, "vllm_bench.json"))
+    else:
+        ttft = read_ttft(os.path.join(extra, "summary.csv"))
     trace = read_trace(os.path.join(folder, "pd_trace_summary.txt"))
-    if ttft is None or not trace:
+    if (bench is None and ttft is None) or not trace:
         return {"branch": branch, "ok": False, "why": "结果文件不完整"}
-    health = read_pairs(os.path.join(folder, "extra", "health.tsv"), "\t")
+    health = read_pairs(os.path.join(extra, "health.tsv"), "\t")
     return {
         "branch": branch,
         "ok": True,
         "name": os.path.basename(folder),
+        "tool": tool,
+        # ttft 是 multi-round-qa.py 的结果，bench 是 vllm bench serve 的结果，每次运行只有其中一项
         "ttft": ttft,
+        "bench": bench,
         "trace": trace,
-        "info": read_pairs(os.path.join(folder, "extra", "run_info.txt"), ": "),
+        "info": info,
         "health": {k: int(v) for k, v in health.items() if v.isdigit()},
     }
 
@@ -133,7 +245,10 @@ def short_name(run):
     size = ""
     if match:
         size = f"{(int(match.group(1)) + int(match.group(2))) / 1000:.1f}k".replace(".0k", "k")
-    return " ".join(x for x in (run["info"].get("分支", run["branch"]), size) if x)
+    name = " ".join(x for x in (run["info"].get("分支", run["branch"]), size) if x)
+    if run.get("tool") == TOOL_BENCH:
+        name += "（vllm bench）"
+    return name
 
 
 def mean_of(values):
@@ -158,6 +273,17 @@ def millis(value):
     return "—" if value is None else f"{value:.1f}"
 
 
+def amount(value, kind):
+    """vllm bench serve 的一项指标：时间保留一位小数，速率保留两位小数，数量取整。"""
+    if value is None:
+        return "—"
+    if kind == "ms":
+        return f"{value:.1f}"
+    if kind == "rate":
+        return f"{value:.2f}"
+    return f"{value:.0f}" if value == int(value) else f"{value:.1f}"
+
+
 def main(argv):
     # 控制台输出固定用 UTF-8，不受终端编码的影响
     if hasattr(sys.stdout, "reconfigure"):
@@ -178,8 +304,13 @@ def main(argv):
                 order.append(parts[0])
 
     good = {b: [r for r in runs if r["branch"] == b and r["ok"]] for b in order}
-    heads = [short_name(good[b][0]) if good[b] else b for b in order]
+    head = {b: (short_name(good[b][0]) if good[b] else b) for b in order}
+    heads = [head[b] for b in order]
     bad = {b: [r for r in runs if r["branch"] == b and not r["ok"]] for b in order}
+    # 各组用的是哪种压测工具。同一组里的运行用的是同一种
+    tool = {b: good[b][0]["tool"] for b in order if good[b]}
+    qa = [b for b in order if tool.get(b) == TOOL_QA]
+    vb = [b for b in order if tool.get(b) == TOOL_BENCH]
     csv_rows = []
 
     def add(section, metric, branch, value, count):
@@ -187,8 +318,10 @@ def main(argv):
 
     # ------------------------------------------------------------ 报告
     out = ["# MP+PD 连续测试汇总", ""]
-    out.append("每个数值都是各次运行结果的平均。TTFT 由压测工具在客户端测量，单位是秒；"
-               "其余耗时来自打点汇总表，单位是毫秒。")
+    out.append("每个数值都是各次运行结果的平均。"
+               + ("vllm bench serve 的各项时间由压测工具在客户端测量，单位是毫秒；" if vb else "")
+               + ("TTFT 由压测工具在客户端测量，单位是秒；" if qa else "")
+               + "其余耗时来自打点汇总表，单位是毫秒。")
     out.append("")
 
     # 各组的配置和运行情况
@@ -214,7 +347,7 @@ def main(argv):
                  rows)
     out.append("")
 
-    # 压测工具的 TTFT
+    # 压测工具的 TTFT（multi-round-qa.py）
     ttft_metrics = [
         ("每次运行的请求数", "requests", False),
         ("每次请求的平均生成 token 数", "generated", False),
@@ -224,25 +357,70 @@ def main(argv):
         ("平均 TTFT，第 2 轮起", "later_mean", True),
         ("中位 TTFT，第 2 轮起", "later_p50", True),
     ]
-    rows = []
-    for label, key, is_time in ttft_metrics:
-        row = [label]
-        for b in order:
-            values = [r["ttft"][key] for r in good[b]]
-            value = mean_of(values)
-            row.append(seconds(value) if is_time else (str(int(round(value))) if value else "—"))
-            add("压测工具的 TTFT", label, b, value, len([v for v in values if v is not None]))
+    if qa:
+        rows = []
+        for label, key, is_time in ttft_metrics:
+            row = [label]
+            for b in qa:
+                values = [r["ttft"][key] for r in good[b]]
+                value = mean_of(values)
+                row.append(seconds(value) if is_time else (str(int(round(value))) if value else "—"))
+                add("压测工具的 TTFT", label, b, value, len([v for v in values if v is not None]))
+            rows.append(row)
+        row = ["平均 TTFT 的最小值 ~ 最大值"]
+        for b in qa:
+            values = [r["ttft"]["mean"] for r in good[b]]
+            row.append(f"{seconds(min(values))} ~ {seconds(max(values))}" if values else "—")
         rows.append(row)
-    row = ["平均 TTFT 的最小值 ~ 最大值"]
-    for b in order:
-        values = [r["ttft"]["mean"] for r in good[b]]
-        row.append(f"{seconds(min(values))} ~ {seconds(max(values))}" if values else "—")
-    rows.append(row)
-    out += table(["指标，秒"] + heads, rows)
-    out.append("")
-    out.append("第 1 轮是每个用户的第一次请求，缓存里还没有内容；第 2 轮起才能用到缓存。"
-               "最后一行反映各次运行之间的波动：两个分支的差距小于这个波动范围时，不能认为它们有差别。")
-    out.append("")
+        out += table(["指标，秒"] + [head[b] for b in qa], rows)
+        out.append("")
+        out.append("第 1 轮是每个用户的第一次请求，缓存里还没有内容；第 2 轮起才能用到缓存。"
+                   "最后一行反映各次运行之间的波动：两个分支的差距小于这个波动范围时，不能认为它们有差别。")
+        out.append("")
+
+    # vllm bench serve 的指标。时间单位是毫秒；其余几项的单位写在名称里
+    bench_metrics = [
+        ("完成的请求数", "requests", "count"),
+        ("失败的请求数", "failed", "count"),
+        ("平均输入 token 数", "input", "count"),
+        ("平均输出 token 数", "output", "count"),
+        ("平均 TTFT，毫秒", "ttft_mean", "ms"),
+        ("中位 TTFT，毫秒", "ttft_p50", "ms"),
+        ("P90 TTFT，毫秒", "ttft_p90", "ms"),
+        ("P99 TTFT，毫秒", "ttft_p99", "ms"),
+        ("平均 TPOT，毫秒", "tpot_mean", "ms"),
+        ("中位 TPOT，毫秒", "tpot_p50", "ms"),
+        ("P99 TPOT，毫秒", "tpot_p99", "ms"),
+        ("平均 ITL，毫秒", "itl_mean", "ms"),
+        ("P99 ITL，毫秒", "itl_p99", "ms"),
+        ("平均整条请求耗时，毫秒", "e2el_mean", "ms"),
+        ("中位整条请求耗时，毫秒", "e2el_p50", "ms"),
+        ("P99 整条请求耗时，毫秒", "e2el_p99", "ms"),
+        ("请求吞吐，请求/秒", "rps", "rate"),
+        ("输出吞吐，token/秒", "tps", "rate"),
+    ]
+    if vb:
+        rows = []
+        for label, key, kind in bench_metrics:
+            row = [label]
+            for b in vb:
+                values = [r["bench"][key] for r in good[b]]
+                value = mean_of(values)
+                row.append(amount(value, kind))
+                add("vllm bench serve 的指标", label, b, value, len([v for v in values if v is not None]))
+            rows.append(row)
+        row = ["平均 TTFT 的最小值 ~ 最大值，毫秒"]
+        for b in vb:
+            values = [r["bench"]["ttft_mean"] for r in good[b]]
+            row.append(f"{millis(min(values))} ~ {millis(max(values))}" if values else "—")
+        rows.append(row)
+        out += table(["指标"] + [head[b] for b in vb], rows)
+        out.append("")
+        out.append("TTFT 是从发出请求到收到第一个 token 的时间，请求同样经过代理，包含 P、D 两段。"
+                   "TPOT 是收到第一个 token 之后，平均每个 token 用的时间；"
+                   "ITL 是相邻两个 token 之间的间隔；"
+                   "整条请求耗时是从发出请求到收到最后一个 token 的时间。")
+        out.append("")
 
     # 打点汇总表：平均值、中位数
     keys = []
@@ -301,14 +479,18 @@ def main(argv):
     # 每次运行的明细
     rows = []
     for r in runs:
-        if r["ok"]:
-            rows.append([
-                r["name"], r["branch"], r["info"].get("LMCache-Ascend 提交", "—"),
-                r["ttft"]["requests"], seconds(r["ttft"]["mean"]),
-                seconds(r["ttft"]["later_mean"]), sum(r["health"].values()),
-            ])
-        else:
+        if not r["ok"]:
             rows.append([r.get("why", "失败"), r["branch"], "—", "—", "—", "—", "—"])
+            continue
+        if r["tool"] == TOOL_BENCH:
+            # vllm bench serve 没有轮次，"第 2 轮起"一栏留空
+            count, mean, later = r["bench"]["requests"], r["bench"]["ttft_mean"] / 1000, None
+        else:
+            count, mean, later = r["ttft"]["requests"], r["ttft"]["mean"], r["ttft"]["later_mean"]
+        rows.append([
+            r["name"], r["branch"], r["info"].get("LMCache-Ascend 提交", "—"),
+            count, seconds(mean), seconds(later), sum(r["health"].values()),
+        ])
     out += table(["运行编号", "分支", "LMCache-Ascend 提交", "请求数", "平均 TTFT，秒",
                   "第 2 轮起的平均 TTFT，秒", "异常合计"], rows)
     out.append("")
@@ -331,8 +513,16 @@ def main(argv):
         out.append("- 压测工具的 TTFT、`done` 记录的 `total_ms` 和两侧引擎内部的各项耗时，各组之间可以直接比较。")
     out.append("- `done` 记录的 `total_ms` 是整个请求的耗时，包含生成回答的时间。各组回答的长度不同时，"
                "不要直接比较这一项。")
-    out.append("- `pd_trace_summary.txt` 里各行的数值是所有请求的平均，其中包含每个用户第 1 轮的冷启动请求。"
-               "打点没有按轮次拆分，按轮次拆分的只有压测工具的 TTFT。")
+    if qa:
+        out.append("- `pd_trace_summary.txt` 里各行的数值是所有请求的平均，其中包含每个用户第 1 轮的冷启动请求。"
+                   "打点没有按轮次拆分，按轮次拆分的只有压测工具的 TTFT。")
+    if vb:
+        out.append("- vllm bench serve 发的是一批互相独立的单轮请求。每条请求由共用前缀和一段只属于这条请求的内容组成，"
+                   "相当于 multi-round-qa.py 里每个用户第 1 轮的请求。它的 TTFT 应该和 multi-round-qa.py 的"
+                   "“第 1 轮”TTFT 接近，不要和“第 2 轮起”的数值比较。")
+        out.append("- vllm bench serve 开始压测前会先发一条请求确认服务可用。这条请求不计入压测结果，"
+                   "但它的打点记录留在打点文件里。其余请求都是同一种请求，"
+                   "所以 vllm bench serve 各组的打点汇总表和 TTFT 对应的是同一批请求。")
     out.append("")
 
     text = "\n".join(out)
