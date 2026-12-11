@@ -241,26 +241,51 @@ check_tool() {
     esac
 }
 
+# 取出 vllm bench serve 的完整帮助信息，保存在 BENCH_HELP 里。已经取过就不再取
+# （容器里导入 vllm 要十几秒）。
+# vLLM 0.23.0 起，--help 只列出参数的分组，完整的参数列表要用 --help=all；
+# 更旧的版本用 --help 就能列出全部参数
+bench_help() {
+    local more
+    [ -n "${BENCH_HELP:-}" ] && return 0
+    BENCH_HELP=$(p_exec "vllm bench serve --help 2>&1") || return 1
+    echo "$BENCH_HELP" | grep -q -- '--save-result' && return 0
+    more=$(p_exec "vllm bench serve --help=all 2>&1") || true
+    BENCH_HELP="$BENCH_HELP
+$more"
+}
+
 # 新版 vllm 默认不在结果文件里保存逐条请求的数据，要加 --save-detailed；旧版没有这个参数，也不需要它。
 # 检查结果记在 BENCH_DETAILED_CHECKED 里，每次运行只检查一次。
 # 注意：要直接调用它，不能放在 $(...) 里调用，那样加上的参数留不到外层
 bench_add_detailed() {
     [ -z "${BENCH_DETAILED_CHECKED:-}" ] || return 0
     BENCH_DETAILED_CHECKED=1
-    if p_exec "vllm bench serve --help 2>&1" | grep -q -- '--save-detailed'; then
+    bench_help \
+        || die "在容器里执行 vllm bench serve --help 失败，输出如下：
+$BENCH_HELP"
+    if echo "$BENCH_HELP" | grep -q -- '--save-detailed'; then
         VBENCH_ARGS="$VBENCH_ARGS --save-detailed"
     fi
 }
 
-# 确认容器里的 vllm 带有 vllm bench serve
+# 确认容器里的 vllm 带有 vllm bench serve，并且认识我们要用的每一个参数
 bench_check() {
-    local help_text
-    help_text=$(p_exec "vllm bench serve --help 2>&1") \
+    local arg unknown=""
+    bench_help \
         || die "在容器里执行 vllm bench serve --help 失败，输出如下：
-$help_text"
-    echo "$help_text" | grep -q -- '--save-result' \
+$BENCH_HELP"
+    echo "$BENCH_HELP" | grep -q '^usage: vllm bench serve' \
         || die "容器里的 vllm 没有 vllm bench serve 这个子命令（vLLM 0.8.0 起才有）。vllm bench serve --help 的输出如下：
-$help_text"
+$BENCH_HELP"
+    # 参数在帮助信息里是这样列出来的：“--backend BACKEND”“--ignore-eos”，前面是空格
+    for arg in $VBENCH_ARGS; do
+        case "$arg" in
+            --*) echo "$BENCH_HELP" | grep -qEq "(^|[[:space:],])$arg([[:space:]]|$)" || unknown="$unknown $arg" ;;
+        esac
+    done
+    [ -z "$unknown" ] \
+        || die "容器里的 vllm bench serve 不认识这些参数：$unknown。用下面的命令可以查看它支持的参数：docker exec $C vllm bench serve --help=all"
     p_exec "test -f $BENCH_MODEL_PATH/tokenizer_config.json" \
         || die "容器里找不到 $BENCH_MODEL_PATH/tokenizer_config.json。vllm bench serve 用模型目录里的分词器统计 token 数，模型在别的位置时用 BENCH_MODEL_PATH 指定"
     bench_add_detailed
@@ -596,6 +621,11 @@ stage_collect() {
 stage_batch() {
     local total round spec branch lengths tool name bshared bhist n dir group manifest batch_dir m
     local -a combos=()
+    # 用到 vllm bench serve 时，开始之前先确认它可用。
+    # 它不可用（或者不认识我们用的参数）时，每一次运行都会在“检查”这一步失败，没有必要再开始
+    case " $BATCH_TOOLS " in
+        *" vllm_bench "*) step "连续测试开始之前，先确认 vllm bench serve 可以使用"; bench_check ;;
+    esac
     # 组合：分支 × 前缀长度 × 压测工具；BATCH_ONLY 不为空时只保留其中列出的分支
     for tool in $BATCH_TOOLS; do
         for branch in $BATCH_BRANCHES; do
